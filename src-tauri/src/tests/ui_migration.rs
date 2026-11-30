@@ -25,6 +25,15 @@ fn js_strip_line_comments(js: &str) -> String {
         .join("\n")
 }
 
+/// R26 P2：Rust 源码行注释剥离，口径同 `js_strip_line_comments`。静态护栏
+/// 用运行时读取时须先剥注释，否则「改坏生产代码 + 原调用留作注释」会假绿。
+fn rs_strip_line_comments(rs: &str) -> String {
+    rs.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn migration_start_response_is_fully_consumed() {
     // R23 P2：改运行时读取（include_str! 变异期缓存）+ 收窄到 mbxMoveDataDir
@@ -861,6 +870,8 @@ fn r25_startup_loads_config_once_and_threads_it_through() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
     )
     .expect("lib.rs 可读");
+    // R26 P2：先剥行注释再匹配，避免注释里出现完整调用形态造成假绿/假红。
+    let src = rs_strip_line_comments(&src);
     let setup = src.find(".setup(|app| {").expect("setup 存在");
     let mut body_end = src[setup..]
         .find("WebviewWindowBuilder::new(")

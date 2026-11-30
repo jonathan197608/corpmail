@@ -113,6 +113,7 @@ scripts/dev-macos.sh             # 构建 → 重签 → 启动
 ```bash
 cd src-tauri
 cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings  # Windows 交叉目标（build-windows.sh 同款，不可与上式并行）
 cargo test --lib -- --test-threads=1    # 单测各自持临时目录 + 钥匙串走 keyfile 分支，须串行
 cargo audit                             # 依赖 CVE 扫描（npm 侧见 e2e/package.json）
 cd .. && node --test e2e/unit/*.test.mjs  # 前端行为测试（Node vm 假 DOM/假时钟；已并入 run.sh 第 0 步）
