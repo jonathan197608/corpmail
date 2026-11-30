@@ -2756,7 +2756,12 @@ fn compose_autosave(state: &AppState, req: &Req) -> Resp {
         // 独立复审 P1：只对「发送后进入撤销窗口」的草稿生效。用户自己设的
         // 远期定时邮件随时间滑入 9s 窗口时，scheduled_at-9 同样会落到当前
         // 时刻附近，但它从未点过发送，不得拒绝正常编辑（R12）。
-        && scheduled_at.saturating_sub(mail::now_epoch()) <= UNDO_SEND_SECS
+        // R25 P1-2：saturating_sub 对已到期的定时返回 0，会让 T+60 的定时
+        // 在 T+61（调度 worker 2s tick 尚未投递）被误拒——必须先排除已过期。
+        && {
+            let left = scheduled_at.saturating_sub(mail::now_epoch());
+            left > 0 && left <= UNDO_SEND_SECS
+        }
     {
         let send_at_ms = (scheduled_at - UNDO_SEND_SECS).saturating_mul(1000);
         if send_at_ms > 0 && edit_epoch_ms(edit_at) > send_at_ms {

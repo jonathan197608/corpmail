@@ -51,6 +51,7 @@ pub fn is_config_key(key: &str) -> bool {
 ///   目录指针将永久丢失。这种情况下「静默自愈」比启动失败更危险。
 ///
 /// `broken-*` 备份只保留最近 3 份，避免反复启动把锚点目录塞满。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn load(anchor: &Path) -> Result<BTreeMap<String, String>, String> {
     load_with_status(anchor).map(|(map, _)| map)
 }

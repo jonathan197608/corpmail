@@ -3211,6 +3211,53 @@ fn r24_failed_migration_start_defers_unfreeze_until_writes_drain() {
 }
 
 #[test]
+fn r25_startup_chain_single_load_keeps_recovered_data_dir_pointer() {
+    // R25 P0-2：启动链必须只加载一次配置并贯穿。旧实现 resolve_start_dir
+    // 内部 load 触发损坏自愈（原文改名备份、指针从备份恢复到临时 map 后丢弃），
+    // try_open_with_anchor 再 load 读到空 map → 指针丢失 + D6 横幅不显示。
+    // 这里按 lib.rs 的真实顺序重建启动链，断言两者都保住。
+    let anchor = temp_dir("r25-startup-single-load");
+    let data_dir = anchor.join("custom-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    // resolve_start_dir 的有效性判据是「目录存在且含 corpmail.db」，
+    // 补一个空库占位（db::open 会完成初始化）
+    std::fs::write(data_dir.join("corpmail.db"), b"").unwrap();
+    std::fs::write(
+        anchor.join(crate::conf::CONFIG_FILE),
+        format!(
+            "data_dir_override = \"{}\"\naccount_prefix = [broken\n",
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+    // 与 lib.rs setup 完全同构：一次 load_with_status → 两份派生数据
+    let (conf_map, recovered) = crate::conf::load_with_status(&anchor).unwrap();
+    assert!(recovered, "本次配置确实损坏并自愈");
+    let start = AppState::resolve_start_dir_with_conf(&anchor, &conf_map);
+    assert_eq!(start, data_dir, "损坏配置恢复的指针须定位到自定义目录");
+    let state = AppState::try_open_with_anchor_with_conf(
+        &start,
+        &anchor,
+        conf_map.clone(),
+        recovered,
+    )
+    .unwrap();
+    assert_eq!(
+        state.get(keys::DATA_DIR).and_then(|v| v),
+        Some(data_dir.to_string_lossy().into_owned()),
+        "启动链不得丢掉从备份恢复的数据目录指针"
+    );
+    assert!(
+        state
+            .startup_notice()
+            .unwrap_or_default()
+            .contains("配置文件损坏"),
+        "D6 横幅须出现（本次确实自愈）"
+    );
+    let _ = std::fs::remove_dir_all(&anchor);
+}
+
+#[test]
 fn r24_healthy_config_with_old_backup_has_no_notice() {
     // 独立复审 P2：历史 broken-* 备份会保留，健康配置启动不得误报损坏。
     let dir = temp_dir("r24-conf-no-false-notice");

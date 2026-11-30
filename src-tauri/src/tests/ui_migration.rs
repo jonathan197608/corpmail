@@ -800,10 +800,26 @@ fn r24_all_background_workers_wrap_panic() {
             .expect("worker 必须有按轮 panic 兜底");
         let continue_at = body
             .find("Some(WorkerRound::Continue) => continue")
-            .expect("panic 后必须继续下一轮");
+            .expect("正常轮次必须继续下一轮");
+        // R25 P0-1：早期代码是 `_ => return`，把 worker_round 返回的 None
+        // （= 本轮 panic）当成 Stop 直接退出线程。必须是三分支：Stop 才退出，
+        // None 退避后继续，且 match 内不得再出现兜底的 `_ => return`。
+        let stop_at = body
+            .find("Some(WorkerRound::Stop) => return")
+            .expect("只有显式 Stop 才允许退出 worker");
+        let none_at = body
+            .find("None => {")
+            .expect("panic（None）必须单独成分支，不得被通配吞掉");
+        let tail = &body[none_at..];
+        tail.find("continue;")
+            .expect("None 分支必须继续下一轮，不能让 worker 停摆");
         assert!(
-            loop_at < round_at && round_at < continue_at,
-            "worker {name} 必须在 loop 内按轮 catch_unwind 并继续：{body}"
+            !body.contains("_ => return"),
+            "worker {name} 不得用 `_ => return` 吞掉 panic 的 None：{body}"
+        );
+        assert!(
+            loop_at < round_at && round_at < continue_at && continue_at < stop_at && stop_at < none_at,
+            "worker {name} 必须在 loop 内按轮 catch_unwind：Continue/Stop/None 三分支且 None 继续：{body}"
         );
     }
 }
@@ -832,5 +848,45 @@ fn r24_bootstrap_freeze_covers_cold_open_until_window_ready() {
     assert!(
         enter < resolve && resolve < window && window < finish,
         "顺序必须是 置冻结 → 解析目录 → 建窗口 → 解冻"
+    );
+}
+
+#[test]
+fn r25_startup_loads_config_once_and_threads_it_through() {
+    // R25 P0-2：lib.rs setup 内配置只能 load_with_status 一次，map 必须传给
+    // resolve_start_dir_with_conf / try_open_with_anchor_with_conf 两条路径；
+    // 旧实现 resolve_start_dir 与 try_open_with_anchor 各自 load 导致损坏自愈
+    // 被二次加载抵消。state 层集成测试覆盖不到 lib.rs 调用顺序，这里钉住。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    let setup = src.find(".setup(|app| {").expect("setup 存在");
+    let mut body_end = src[setup..]
+        .find("WebviewWindowBuilder::new(")
+        .expect("主窗口创建点");
+    body_end += setup;
+    let body = &src[setup..body_end];
+    assert_eq!(
+        body.matches("conf::load_with_status(").count(),
+        1,
+        "启动链只应加载配置一次：{body}"
+    );
+    assert!(
+        body.contains("AppState::resolve_start_dir_with_conf(")
+            && body.contains("AppState::try_open_with_anchor_with_conf("),
+        "解析目录与开库必须使用带 conf 的函数：{body}"
+    );
+    assert!(
+        !body.contains("AppState::resolve_start_dir(")
+            && !body.contains("AppState::try_open_with_anchor("),
+        "不得回退到自行二次加载配置的旧入口：{body}"
+    );
+    let conf_load = body.find("conf::load_with_status(").unwrap();
+    let resolve = body.find("AppState::resolve_start_dir_with_conf(").unwrap();
+    let open = body.find("AppState::try_open_with_anchor_with_conf(").unwrap();
+    assert!(
+        conf_load < resolve && resolve < open,
+        "顺序必须是 加载配置 → 解析目录 → 开库：{body}"
     );
 }

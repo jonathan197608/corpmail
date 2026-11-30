@@ -1740,6 +1740,18 @@ function mbxAutosaveRespOk(xhr) {
     return !res || res.ok !== false;
 }
 
+// R25 P1-1：htmx 的 `handler`（html swap 接管）先于 `htmx:afterRequest` 触发，
+// finish() 的 settled 标志会让随后到达的 onDone 变成 no-op。因此失败文案必须
+// 在 handler 内就解析出来一并透传，两处共用同一函数避免口径漂移。
+function mbxAutosaveErrorFromXhr(xhr) {
+    if (mbxAutosaveRespOk(xhr) || !xhr || !xhr.responseText) return '';
+    try {
+        var body = JSON.parse(xhr.responseText);
+        if (body && body.error) return String(body.error);
+    } catch (e) { /* 非 JSON：保留空串，用通用文案 */ }
+    return '';
+}
+
 function mbxAutosaveSnapshot(form) {
     var values = {};
     try {
@@ -1793,17 +1805,11 @@ function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
             var xhr = d.xhr;
             // R24 D1：ok:false 时后端可带 error 文案（撤销窗口内拒改正文），
             // 透传给 trigger 显示，避免用户只看到笼统的「自动保存失败」。
-            var err = '';
-            if (!mbxAutosaveRespOk(xhr) && xhr && xhr.responseText) {
-                try {
-                    var body = JSON.parse(xhr.responseText);
-                    if (body && body.error) err = String(body.error);
-                } catch (e) { /* 非 JSON：保留空串，用通用文案 */ }
-            }
+            // R25 P1-1：解析逻辑与 handler 共用，时序无关。
             finish({
                 ok: mbxAutosaveRespOk(xhr),
                 status: xhr ? xhr.status : 0,
-                error: err
+                error: mbxAutosaveErrorFromXhr(xhr)
             });
         }
         doc.body.addEventListener('htmx:afterRequest', onDone);
@@ -1868,7 +1874,14 @@ function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
                             renderPicked(false);
                         }
                     }
-                    finish({ ok: ok, status: xhr ? xhr.status : 0, skipped: skipped });
+                    // R25 P1-1：handler 先于 afterRequest 到达，失败文案必须在此
+                    // 一并透传，否则 settled 会让 onDone 的 error 被吞掉。
+                    finish({
+                        ok: ok,
+                        status: xhr ? xhr.status : 0,
+                        skipped: skipped,
+                        error: mbxAutosaveErrorFromXhr(xhr)
+                    });
                 }
             });
             if (pending && typeof pending.catch === 'function') {

@@ -154,18 +154,38 @@ pub fn run() {
             // M5 自定义数据目录：先开锚点（系统默认目录）库读 data_dir_override
             // 指针，指针有效（目录存在）则定位用户目录，否则安全回退锚点目录
             let anchor = app.path().app_data_dir()?;
-            let data_dir = state::AppState::resolve_start_dir(&anchor);
+            // R25 P0-2：配置只加载一次并贯穿启动链。旧实现 resolve_start_dir
+            // 内部 load 触发损坏自愈（原文已改名备份，指针从备份恢复到临时 map
+            // 后被丢弃），随后 try_open_with_anchor 再 load 读到空 map → 指针与
+            // D6 横幅全丢，向导保存还会覆盖唯一指针。这里一次性拿到 map 与
+            // recovered 标记，两条启动路径复用同一份。
+            let (conf_map, recovered_from_broken) = match conf::load_with_status(&anchor) {
+                Ok(v) => v,
+                Err(e) => return Err(startup_fatal(app, &e)),
+            };
+            let data_dir =
+                state::AppState::resolve_start_dir_with_conf(&anchor, &conf_map);
             // 启动降级（审计 P1-3）：自定义数据目录不可用（外置盘拔出/权限变更/
             // 库损坏）时回退锚点目录重试一次——迁移前的原数据就留在锚点，
             // 用户至少能进应用；两者皆失败才报错退出，且必须有可见提示
-            let state = match state::AppState::try_open_with_anchor(&data_dir, &anchor) {
+            let state = match state::AppState::try_open_with_anchor_with_conf(
+                &data_dir,
+                &anchor,
+                conf_map.clone(),
+                recovered_from_broken,
+            ) {
                 Ok(s) => s,
                 Err(err) if data_dir != anchor => {
                     eprintln!(
                         "[startup] 自定义数据目录不可用（{err}），回退默认目录 {}",
                         anchor.display()
                     );
-                    match state::AppState::try_open_with_anchor(&anchor, &anchor) {
+                    match state::AppState::try_open_with_anchor_with_conf(
+                        &anchor,
+                        &anchor,
+                        conf_map.clone(),
+                        recovered_from_broken,
+                    ) {
                         Ok(s) => {
                             // R24 D7：回退成功也必须让用户看到——否则用户以为
                             // 邮件丢了（其实在用默认目录）。横幅明示原目录与当前目录。
@@ -551,7 +571,13 @@ fn spawn_seen_worker<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
             });
             match outcome {
                 Some(WorkerRound::Continue) => continue,
-                _ => return,
+                Some(WorkerRound::Stop) => return,
+                None => {
+                    // 本轮 panic 已在 worker_round 内留痕；短暂退避避免热循环，
+                    // 然后继续下一轮，避免 worker 永久停摆。
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
             }
         }
     });
@@ -642,7 +668,13 @@ fn spawn_fetch_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
             });
             match outcome {
                 Some(WorkerRound::Continue) => continue,
-                _ => return,
+                Some(WorkerRound::Stop) => return,
+                None => {
+                    // 本轮 panic 已在 worker_round 内留痕；短暂退避避免热循环，
+                    // 然后继续下一轮，避免 worker 永久停摆。
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
             }
         }
     });
@@ -692,7 +724,13 @@ fn spawn_clean_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
             });
             match outcome {
                 Some(WorkerRound::Continue) => continue,
-                _ => return,
+                Some(WorkerRound::Stop) => return,
+                None => {
+                    // 本轮 panic 已在 worker_round 内留痕；短暂退避避免热循环，
+                    // 然后继续下一轮，避免 worker 永久停摆。
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
             }
         }
     });
@@ -732,7 +770,13 @@ fn spawn_send_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
             });
             match outcome {
                 Some(WorkerRound::Continue) => continue,
-                _ => return,
+                Some(WorkerRound::Stop) => return,
+                None => {
+                    // 本轮 panic 已在 worker_round 内留痕；短暂退避避免热循环，
+                    // 然后继续下一轮，避免 worker 永久停摆。
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
             }
         }
     });

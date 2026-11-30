@@ -592,6 +592,21 @@ impl AppState {
     /// 数据目录失效（外置盘拔出/权限变更）时旧实现的 `.expect` 会让进程直接退出，
     /// Windows GUI 子系统无控制台，用户看到的现象就是「双击没反应」。
     pub fn try_open_with_anchor(data_dir: &Path, anchor_dir: &Path) -> Result<Self, String> {
+        let (conf_map, recovered) = crate::conf::load_with_status(anchor_dir)?;
+        Self::try_open_with_anchor_with_conf(data_dir, anchor_dir, conf_map, recovered)
+    }
+
+    /// 与 `try_open_with_anchor` 同语义，但配置由启动链**一次性**加载后传入。
+    /// R25 P0-2：旧启动链先 `resolve_start_dir`→`conf::load` 触发损坏自愈（备份
+    /// 原文并从中恢复 data_dir_override），随后本函数再 `load_with_status` 时
+    /// 配置文件已被改名，读到空 map → 数据目录指针与 D6 横幅双双丢失。
+    /// 此处让 map 与 recovered 标记贯穿全链，杜绝二次加载。
+    pub fn try_open_with_anchor_with_conf(
+        data_dir: &Path,
+        anchor_dir: &Path,
+        conf_map: crate::conf::ConfigMap,
+        recovered_from_broken: bool,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| format!("数据目录无法创建（{}）：{e}", data_dir.display()))?;
         let mut conn = crate::db::open(&data_dir.join("corpmail.db"))
@@ -624,8 +639,7 @@ impl AppState {
             eprintln!("[thread] 会话归组键回填失败（忽略）：{err}");
         }
         // D6：配置损坏自愈后从备份恢复了数据目录指针——提示用户原文已备份，
-        // 避免「配置 mysteriously 空了」的困惑；指针本身已带回 map 不会丢。
-        let (conf_map, recovered_from_broken) = crate::conf::load_with_status(anchor_dir)?;
+        // 避免「配置 mysteriously 空了」的困惑；指针本身已由启动链一次加载带回。
         // D6 横幅只认「本次确实自愈」：历史 broken-* 备份会长期保留，
         // 用文件存在与否判断会让健康配置每次启动都误报损坏。
         let recovered_dir_note = if recovered_from_broken {
@@ -711,17 +725,24 @@ impl AppState {
     ///
     /// 有效性 = 目录存在且含 corpmail.db（迁移快照必有；空壳/失效目录不采纳，
     /// 安全回退锚点目录——迁移前的原数据就留在那里）
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn resolve_start_dir(anchor: &Path) -> PathBuf {
-        let usable = |p: &str| Path::new(p).join("corpmail.db").is_file();
-        // 读不到配置就按锚点目录启动（AppState::open 会再读一次并给出启动失败
-        // 提示，这里只负责别让"指针在但读不出"变成打开错误的库）
-        let cfg = match crate::conf::load(anchor) {
-            Ok(c) => c,
+        // 测试/兼容入口：自行加载一次配置后委托。生产启动链必须走
+        // `resolve_start_dir_with_conf`，与 `try_open_with_anchor_with_conf`
+        // 共用同一份已加载 map，避免损坏自愈被二次加载抵消（R25 P0-2）。
+        let cfg = match crate::conf::load_with_status(anchor) {
+            Ok((c, _)) => c,
             Err(e) => {
                 eprintln!("[state] {e}");
                 return anchor.to_path_buf();
             }
         };
+        Self::resolve_start_dir_with_conf(anchor, &cfg)
+    }
+
+    /// 用启动链已加载的配置解析数据目录指针，不再自行读盘。
+    pub fn resolve_start_dir_with_conf(anchor: &Path, cfg: &crate::conf::ConfigMap) -> PathBuf {
+        let usable = |p: &str| Path::new(p).join("corpmail.db").is_file();
         if let Some(p) = cfg.get(keys::DATA_DIR).cloned().filter(|p| usable(p)) {
             return PathBuf::from(p);
         }

@@ -12765,6 +12765,59 @@ fn r24_future_schedule_autosave_still_allowed() {
 }
 
 #[test]
+fn r25_expired_schedule_autosave_still_allowed() {
+    // R25 P1-2：scheduled_at 已过期（T+60 的定时在 T+61，调度 worker 2s tick
+    // 尚未投递）时 saturating_sub 返回 0，旧判定 `<= UNDO_SEND_SECS` 会误拒
+    // 正常编辑。必须先排除已过期，仅对未来且落在撤销窗口内的草稿生效。
+    let (state, dir) = temp_state("r25-expired-schedule-autosave");
+    state
+        .set_batch(&[(keys::ACCOUNT_PREFIX, "demo"), (keys::DISPLAY_NAME, "张伟")])
+        .unwrap();
+    let past = mail::now_epoch() - 1;
+    let id = mail::save_draft(
+        &state,
+        &mail::DraftInput {
+            id: None,
+            from_addr: "demo@chinatelecom.cn".into(),
+            from_name: "张伟".into(),
+            to_addrs: "peer@x.cn".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "原主题".into(),
+            body_text: "原正文".into(),
+            in_reply_to: None,
+            scheduled_at: past,
+        },
+    )
+    .unwrap();
+    let body = body(&route(
+        &state,
+        &assets(),
+        &req(
+            "POST",
+            "/compose/autosave",
+            &form(&[
+                ("draft_id", &id.to_string()),
+                ("to_addrs", "peer@x.cn"),
+                ("body_text", "过期定时编辑正文"),
+                ("form_edit_at", &(mail::now_epoch() * 1000).to_string()),
+            ]),
+        ),
+        &FakeTester { smtp_ok: true, imap_ok: true },
+    ));
+    assert!(
+        body.contains("\"ok\":true"),
+        "已过期定时（尚未投递）须放行 autosave：{body}"
+    );
+    let text: String = state.with_conn(|c| {
+        c.query_row("SELECT body_text FROM emails WHERE id=?1", [id], |r| r.get(0))
+            .unwrap()
+    });
+    assert_eq!(text, "过期定时编辑正文");
+    cleanup(&dir);
+}
+
+#[test]
 fn r24_startup_notice_renders_in_list_banner() {
     // R24 D6/D7/D3：启动期异常提示须在列表顶栏渲染为横幅，用户进应用必见。
     let (state, dir) = temp_state("r24-startup-notice");
