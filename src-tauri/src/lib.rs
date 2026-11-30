@@ -117,7 +117,19 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .register_uri_scheme_protocol("ui", |ctx, request| {
             let app = ctx.app_handle();
-            let state = app.state::<state::AppState>();
+            // R28：主窗口先于 AppState 创建，协议回调在装配完成前就可能进来。
+            // 此时只服务静态 boot 页；其余请求明确 503。绝不能 `state()`——
+            // 它会在状态缺失时 panic，跨 FFI 直接 abort 整个进程。
+            let state = match app.try_state::<state::AppState>() {
+                Some(s) => s,
+                None => {
+                    let boot_req = ui::Req::parse_from(&request);
+                    if boot_req.path == "/__boot" {
+                        return ui::to_http_response(ui::Resp::boot_page());
+                    }
+                    return ui::to_http_response(ui::Resp::not_ready());
+                }
+            };
             let assets = ui::EmbeddedAssets::new(app);
             // 请求体上限（审计 R55）：在克隆进 Req 之前拒绝，超大 body 不进内存两次
             if request.body().len() > ui::MAX_REQUEST_BODY {
@@ -150,27 +162,64 @@ pub fn run() {
             // 并降级锚点库时，期间落库的邮件会进错库。先置启动冻结，窗口建好
             // 后再统一解冻；降级重试打开的 AppState 同样继承冻结位。
             state::enter_bootstrap_freeze();
-            // 状态在窗口创建前装配：协议回调依赖 AppState（设计 §2）。
-            // M5 自定义数据目录：先开锚点（系统默认目录）库读 data_dir_override
-            // 指针，指针有效（目录存在）则定位用户目录，否则安全回退锚点目录
+            let started = std::time::Instant::now();
             let anchor = app.path().app_data_dir()?;
+            startup_log_reset(&anchor);
+            startup_log(&anchor, started, "setup: freeze on, anchor ready");
+
+            // R28：主窗口先于 AppState 创建。boot 页是协议层静态响应，不依赖
+            // 数据库/模板；Windows WebView2 初始化（首启 1-3s）与开库及五项
+            // 存量修复并行，用户不再对着「进程在、窗口不来」干等。
+            let boot_url: tauri::Url = format!("{APP_URL}__boot")
+                .parse()
+                .expect("boot URL 为常量拼接，恒合法");
+            let main_window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(boot_url))
+                .title("企业邮箱客户端")
+                .inner_size(1440.0, 900.0)
+                .min_inner_size(560.0, 400.0)
+                .background_color(tauri::webview::Color(0xf2, 0xf4, 0xf8, 0xff))
+                .resizable(true)
+                .center()
+                // R27：禁用 WebView 右键菜单（含 iframe）。Tauri 2.12 未暴露
+                // WebView2 的 AreDefaultContextMenusEnabled，改用注入脚本在
+                // contextmenu 事件里 preventDefault，覆盖主框架与内嵌预览。
+                .initialization_script_for_all_frames(
+                    "document.addEventListener('contextmenu', function (e) { e.preventDefault(); });",
+                )
+                .build()?;
+            startup_log(&anchor, started, "setup: main window built (boot page)");
+
+            // R28：装配逻辑收进闭包，生产构建在后台线程跑；e2e 主链路仍同步跑
+            // （阶段一/二依赖 setup 返回即就绪）。两条分支各自 move 闭包。
+            let app_handle = app.handle().clone();
+            let thread_handle = app_handle.clone();
+            let anchor_for_boot = anchor.clone();
+            let bootstrap = move || -> Result<(), Box<dyn std::error::Error>> {
+                let app = &app_handle;
+                let anchor = anchor_for_boot.as_path();
+                // R24 独立复审 P1：协议回调注册早于 setup，冷启动打开/降级期间
+                // 必须靠静态 BOOTSTRAP_FREEZE 冻结写入（已在闭包外置位）。
+                // M5 自定义数据目录：先开锚点库读 data_dir_override 指针，
+                // 指针有效则定位用户目录，否则安全回退锚点目录。
             // R25 P0-2：配置只加载一次并贯穿启动链。旧实现 resolve_start_dir
             // 内部 load 触发损坏自愈（原文已改名备份，指针从备份恢复到临时 map
             // 后被丢弃），随后 try_open_with_anchor 再 load 读到空 map → 指针与
             // D6 横幅全丢，向导保存还会覆盖唯一指针。这里一次性拿到 map 与
             // recovered 标记，两条启动路径复用同一份。
-            let (conf_map, recovered_from_broken) = match conf::load_with_status(&anchor) {
+            let (conf_map, recovered_from_broken) = match conf::load_with_status(anchor) {
                 Ok(v) => v,
                 Err(e) => return Err(startup_fatal(app, &e)),
             };
+            startup_log(anchor, started, "bootstrap: config loaded");
             let data_dir =
-                state::AppState::resolve_start_dir_with_conf(&anchor, &conf_map);
+                state::AppState::resolve_start_dir_with_conf(anchor, &conf_map);
+            startup_log(anchor, started, "bootstrap: data dir resolved");
             // 启动降级（审计 P1-3）：自定义数据目录不可用（外置盘拔出/权限变更/
             // 库损坏）时回退锚点目录重试一次——迁移前的原数据就留在锚点，
             // 用户至少能进应用；两者皆失败才报错退出，且必须有可见提示
             let state = match state::AppState::try_open_with_anchor_with_conf(
                 &data_dir,
-                &anchor,
+                anchor,
                 conf_map.clone(),
                 recovered_from_broken,
             ) {
@@ -181,8 +230,8 @@ pub fn run() {
                         anchor.display()
                     );
                     match state::AppState::try_open_with_anchor_with_conf(
-                        &anchor,
-                        &anchor,
+                        anchor,
+                        anchor,
                         conf_map.clone(),
                         recovered_from_broken,
                     ) {
@@ -206,6 +255,11 @@ pub fn run() {
                 }
                 Err(err) => return Err(startup_fatal(app, &err)),
             };
+            startup_log(
+                anchor,
+                started,
+                "bootstrap: db opened, repairs done",
+            );
             // M3 发送队列：单飞 worker（崩溃残留 queued 补发），窗口创建前就绪
             state.start_send_worker();
             // 新邮件通知钩子（收件轮完成 → 本轮窗口内未读新件汇总一条系统通知）
@@ -216,7 +270,7 @@ pub fn run() {
             // 注册点在 manage() 之前不能 state()，但**回调执行时**注入已完成，
             // 因此改为在闭包内动态取当前 AppState 的数据目录。
             {
-                let handle: tauri::AppHandle = app.handle().clone();
+                let handle: tauri::AppHandle = app.clone();
                 let notify_handle = handle.clone();
                 state.set_notify_hook(std::sync::Arc::new(move |since, _added| {
                     if let Some(st) = notify_handle.try_state::<state::AppState>() {
@@ -232,6 +286,7 @@ pub fn run() {
                 }));
             }
             app.manage(state);
+            startup_log(anchor, started, "bootstrap: state managed");
 
             // A3：e2e 构建默认仍不注入（95 迁移/冻结断言与阶段二复用链路依赖
             // 同步进程内状态）；只有第三阶段显式给 CORPMAIL_E2E_BACKGROUND=1，
@@ -243,7 +298,7 @@ pub fn run() {
                 // 事件回传，迁移完成自动退出（用户重开即用新目录）。
                 // 未注入（单元测试 / 主链路 e2e）时 start_migration 走同步，保持既有
                 // 测试语义；第三阶段由开关临时打开，见 run.sh 6/7 步。
-                let handle: tauri::AppHandle = app.handle().clone();
+                let handle: tauri::AppHandle = app.clone();
                 app.state::<state::AppState>()
                     .set_migration_executor(std::sync::Arc::new(move |dest| {
                         let app = handle.clone();
@@ -320,39 +375,66 @@ pub fn run() {
                     }));
             }
 
-            // M4-1 托盘常驻：图标 + 菜单 + 左键唤起 + 未读角标（setup 需在
-            // manage 之后：refresh_badge 读 AppState）
-            // 第八轮 P2-5：托盘失败只降级（无托盘入口），不再 ? 冒泡让
-            // builder.build().expect 把整个应用启动打挂。
-            tray::setup(app.handle());
+            // M4-1 托盘常驻：图标 + 菜单 + 左键唤起 + 未读角标（需在 manage
+            // 之后：refresh_badge 读 AppState）。第八轮 P2-5：失败只降级。
+            tray::setup(app);
+            startup_log(anchor, started, "bootstrap: tray ready");
 
-            // M4 收件调度 + M5 清理器 + M4-2 定时发送调度：常驻线程
-            // （每轮重读设置，改参数即时生效）
-            spawn_fetch_scheduler(app.app_handle().clone());
-            spawn_clean_scheduler(app.app_handle().clone());
-            spawn_send_scheduler(app.app_handle().clone());
-            // 已读回写 worker：合并窗口 + 单次连接批量 STORE（替代每封一次登录）
-            spawn_seen_worker(app.app_handle().clone());
-
-            let url: tauri::Url = APP_URL.parse().expect("入口 URL 为常量，恒合法");
-            // 主窗口在运行时创建：入口 URL 依赖平台（自定义协议映射差异），配置文件表达不了
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("企业邮箱客户端")
-                // 默认 1440×900（M5 实测 15 页面零滚动条；内容最高需求 812px @1280 宽）
-                .inner_size(1440.0, 900.0)
-                .min_inner_size(560.0, 400.0)
-                // 启动等待动画配套（M5）：窗口底色=应用背景色，消除 WebView
-                // 初始化期（Windows 首启 1-3s）的刺眼纯白；首帧由 base.html
-                // 内联 #boot spinner 承接
-                .background_color(tauri::webview::Color(0xf2, 0xf4, 0xf8, 0xff))
-                .resizable(true)
-                .center()
-                .build()?;
             // 主窗口已可接管交互：解除 setup 期间的临时冻结。此前所有写请求
             // 都收到 409，不会落进降级重试期间可能被丢弃的库。
+            // R27：worker 必须在解冻之后启动——首收 2s 定时器若撞上启动冻结，
+            // 会把「数据迁移进行中」写成 fetch_error 的假报错。
             app.state::<state::AppState>().finish_bootstrap();
+            startup_log(anchor, started, "bootstrap: unfrozen");
+
+            // M4 收件调度 + M5 清理器 + M4-2 定时发送调度：常驻线程
+            // （每轮重读设置，改参数即时生效）。
+            spawn_fetch_scheduler(app.clone());
+            spawn_clean_scheduler(app.clone());
+            spawn_send_scheduler(app.clone());
+            // 已读回写 worker：合并窗口 + 单次连接批量 STORE（替代每封一次登录）
+            spawn_seen_worker(app.clone());
+            startup_log(anchor, started, "bootstrap: workers spawned");
             Ok(())
-        })
+        };
+
+        if cfg!(not(feature = "e2e")) || e2e_flag("CORPMAIL_E2E_BACKGROUND") {
+            // 生产（及显式后台开关）：装配在后台线程跑，窗口已先显示 boot 页。
+            std::thread::Builder::new()
+                .name("corpmail-bootstrap".into())
+                .spawn(move || match bootstrap() {
+                    Ok(()) => {
+                        if let Some(window) = thread_handle.get_webview_window("main") {
+                            let url: tauri::Url = APP_URL.parse().expect("入口 URL 恒合法");
+                            if let Err(err) = window.navigate(url) {
+                                startup_log(
+                                    &anchor,
+                                    started,
+                                    &format!("bootstrap: navigate failed: {err}"),
+                                );
+                            } else {
+                                startup_log(&anchor, started, "bootstrap: app URL loaded");
+                            }
+                        } else {
+                            startup_log(&anchor, started, "bootstrap: main window missing");
+                        }
+                    }
+                    Err(err) => {
+                        startup_log(&anchor, started, &format!("bootstrap: fatal {err}"));
+                        startup_fatal(&thread_handle, &err.to_string());
+                        thread_handle.exit(1);
+                    }
+                })
+                .map_err(|e| format!("启动线程创建失败：{e}"))?;
+        } else {
+            // e2e 主链路：同步装配，保持阶段一/二「setup 返回即就绪」语义。
+            bootstrap()?;
+            let url: tauri::Url = APP_URL.parse().expect("入口 URL 恒合法");
+            main_window.navigate(url)?;
+            startup_log(&anchor, started, "setup: e2e sync path loaded app URL");
+        }
+        Ok(())
+    })
         // M4-1 托盘常驻：关窗 = 隐藏主窗口（后台收件/定时发送继续），
         // 真退出走托盘菜单「退出」/ Cmd+Q（applicationShouldTerminate 不经
         // 窗口 CloseRequested，不受 prevent_close 影响）。Windows 无 Dock，
@@ -428,12 +510,33 @@ pub fn run() {
     });
 }
 
+/// 启动阶段诊断日志（R28）：Windows GUI 子系统无控制台，stderr 没人看得见；
+/// 每次启动截断一次并追加阶段耗时，用户报「进程在、窗口不来」时能直接定位卡点。
+/// 诊断设施失败一律静默，不阻断启动。
+fn startup_log_reset(anchor: &std::path::Path) {
+    let _ = std::fs::create_dir_all(anchor);
+    let _ = std::fs::write(anchor.join("corpmail.startup.log"), "");
+}
+
+fn startup_log(anchor: &std::path::Path, started: std::time::Instant, stage: &str) {
+    let line = format!("+{:>6} ms  {stage}\n", started.elapsed().as_millis());
+    eprint!("[startup] {line}");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(anchor.join("corpmail.startup.log"))
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 /// 启动致命错误：原生对话框告知用户（GUI 子系统无控制台，stderr 无人可见），
-/// 并把原因交回 setup 由 `run()` 统一终止。
-fn startup_fatal(app: &tauri::App, detail: &str) -> Box<dyn std::error::Error> {
+/// 并把原因交回装配闭包由调用方统一终止。R28 起装配可能在后台线程执行，
+/// 因此参数收敛为 `AppHandle`（`DialogExt` 对任意 `Manager` 实现）。
+fn startup_fatal(app: &tauri::AppHandle, detail: &str) -> Box<dyn std::error::Error> {
     use tauri_plugin_dialog::DialogExt;
-    app.handle()
-        .dialog()
+    app.dialog()
         .message(format!(
             "CorpMail 无法启动。\n\n{detail}\n\n\
              请检查数据目录是否存在且可写；若曾修改数据目录，可删除配置文件 \

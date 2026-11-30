@@ -538,9 +538,18 @@ fn sent_draft_rows_show_recipient_and_toolbar_minimized() {
         "发件箱行「对方」位不应显示发件人（自己）：{html}"
     );
     assert!(html.contains("全选"), "批量组应保留全选");
+    assert_eq!(
+        html.matches(r#"id="ba-select-all""#).count(),
+        1,
+        "发件箱跨页全选入口只能有一个模板位置：{html}"
+    );
+    let at = html.find(r#"id="ba-select-all""#).unwrap();
+    let menu_at = html[..at]
+        .rfind(r#"class="split-menu" hidden"#)
+        .expect("跨页全选必须位于批量操作菜单内");
     assert!(
-        html.contains(r#"id="ba-select-all""#),
-        "发件箱应保留「跨页选择全部」入口：{html}"
+        menu_at < at,
+        "发件箱「跨页选择全部」应统一放在「批量操作⋯」菜单下：{html}"
     );
     assert!(
         html.contains("data-batch=\"delete\"")
@@ -13023,4 +13032,23 @@ fn r24_undo_window_rejects_subsecond_edit_after_send() {
         "发送后 0.5s 的编辑必须拒绝：{body}"
     );
     cleanup(&dir);
+}
+
+#[test]
+fn r28_boot_page_is_static_html_and_not_ready_is_503() {
+    // R28：主窗口先于 AppState 创建，协议回调只能返回静态 boot 页；
+    // 其余请求必须明确 503，而不是 panic 跨 FFI 或落到 404。
+    let boot = Resp::boot_page();
+    assert_eq!(boot.status, 200);
+    assert!(boot.content_type.starts_with("text/html"));
+    let html = String::from_utf8(boot.body).expect("boot 页是 UTF-8");
+    assert!(html.contains("正在启动 CorpMail"), "boot 页必须有可见文案：{html}");
+    assert!(html.contains("<style>"), "boot 页样式内联，首帧不依赖 app.css");
+    assert!(
+        html.contains("id=\"boot\""),
+        "遮罩必须带 id=boot，否则 E2E waitBoot() 在启动期恒真（fail-open）"
+    );
+
+    let not_ready = Resp::not_ready();
+    assert_eq!(not_ready.status, 503);
 }

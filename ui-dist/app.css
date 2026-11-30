@@ -2880,6 +2880,19 @@ form.setup-card .setup-actions {
     color: var(--danger);
 }
 
+/* 错误文案 + 就地重试：同一行排布，按钮复用 .btn.small 视觉规格，
+   不再用浏览器默认 button 样式（R27 用户反馈「按钮格式简陋」）。 */
+.fetch-status .fs-error-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+}
+
+.fetch-status .fs-retry {
+    flex: 0 0 auto;
+}
+
 .fetch-status .fs-new {
     color: var(--ok);
 }
@@ -3029,16 +3042,8 @@ form.setup-card .setup-actions {
     white-space: nowrap;
 }
 
-.mbx-inline #ba-select-all {
-    font-size: 12px;
-    color: var(--accent);
-    text-decoration: none;
-    white-space: nowrap;
-}
-
-.mbx-inline #ba-select-all:hover {
-    text-decoration: underline;
-}
+/* R27：跨页「选择全部 N 封」已统一收进「批量操作⋯」菜单，
+   样式由 .topbar .split-menu a 统一提供；此处的行内常驻样式已移除。 */
 
 
 /* ---------- 星标（M2-1→紧凑化改版）：列表行金色左脊线 + 详情页按钮 ----------

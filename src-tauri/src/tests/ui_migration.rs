@@ -725,17 +725,22 @@ fn p85_tray_failure_degrades_instead_of_aborting_startup() {
     // 第八轮 P2-5：托盘初始化失败只降级为无托盘入口，不得 ? 冒泡到
     // builder.build().expect 让应用完全无法启动；CloseRequested 在无托盘时
     // 必须放行真退出（否则 hide 后无任何入口恢复窗口）。
-    const LIB_RS: &str = include_str!("../lib.rs");
+    // 运行时读源码：include_str! 在变异期会被缓存成旧内容，护栏失去鉴别力。
+    // R28 起装配在 AppHandle 闭包里执行，托盘调用形态随之变成 tray::setup(app)。
+    let lib_rs = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
     assert!(
-        LIB_RS.contains("tray::setup(app.handle());"),
+        lib_rs.contains("tray::setup(app);"),
         "托盘初始化不得用 ? 冒泡错误"
     );
     assert!(
-        !LIB_RS.contains("tray::setup(app.handle())?;"),
+        !lib_rs.contains("tray::setup(app)?;"),
         "托盘失败不得中止整个应用启动"
     );
-    let close_at = LIB_RS.find("tauri::WindowEvent::CloseRequested").unwrap();
-    let close = &LIB_RS[close_at..];
+    let close_at = lib_rs.find("tauri::WindowEvent::CloseRequested").unwrap();
+    let close = &lib_rs[close_at..];
     let close = &close[..close.find("\n            })").unwrap_or(close.len())];
     assert!(
         close.contains("tray_by_id(tray::TRAY_ID).is_none()"),
@@ -854,9 +859,210 @@ fn r24_bootstrap_freeze_covers_cold_open_until_window_ready() {
     let finish = src[setup..]
         .find("finish_bootstrap()")
         .expect("主窗口建好后必须解冻");
+    // R28：窗口改为先建（boot 页静态响应），解析目录/开库移到其后。
+    // 冻结仍必须在最前，解冻仍在最后——顺序变了，约束没变。
     assert!(
-        enter < resolve && resolve < window && window < finish,
-        "顺序必须是 置冻结 → 解析目录 → 建窗口 → 解冻"
+        enter < window && window < resolve && resolve < finish,
+        "顺序必须是 置冻结 → 建 boot 窗口 → 解析目录/开库 → 解冻"
+    );
+}
+
+#[test]
+fn r27_background_workers_start_after_bootstrap_unfreeze() {
+    // R27：四个常驻 worker 必须在 finish_bootstrap 之后启动。首收 2s 定时器
+    // 若在大库启动修复期间先跑，会撞上启动冻结并把「数据迁移进行中」写成
+    // fetch_error，用户进应用后看到假报错。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    let src = rs_strip_line_comments(&src);
+    let setup = src.find(".setup(|app| {").expect("setup 存在");
+    let finish = src[setup..]
+        .find("finish_bootstrap()")
+        .expect("主窗口建好后必须解冻")
+        + setup;
+    for name in [
+        "spawn_fetch_scheduler(",
+        "spawn_clean_scheduler(",
+        "spawn_send_scheduler(",
+        "spawn_seen_worker(",
+    ] {
+        let at = src[setup..]
+            .find(name)
+            .unwrap_or_else(|| panic!("setup 内必须调用 {name}"))
+            + setup;
+        assert!(
+            at > finish,
+            "{name} 必须在 finish_bootstrap 之后启动，实际 {at} <= {finish}"
+        );
+    }
+}
+
+#[test]
+fn r28_boot_page_served_before_state_ready() {
+    // R28：主窗口先于 AppState 创建，协议回调在装配完成前就可能进来。
+    // 必须 try_state + 静态 boot 页，不能让 state() 的 panic 跨 FFI abort。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    let src = rs_strip_line_comments(&src);
+    let start = src
+        .find(".register_uri_scheme_protocol(\"ui\"")
+        .expect("协议回调存在");
+    let end = src[start..]
+        .find("let assets = ui::EmbeddedAssets::new(app);")
+        .expect("启动期分支结束于资源装配")
+        + start;
+    let body = &src[start..end];
+    assert!(
+        body.contains("app.try_state::<state::AppState>()"),
+        "状态未就绪必须走 try_state"
+    );
+    assert!(
+        body.contains("ui::Resp::boot_page()"),
+        "启动期必须能返回静态 boot 页"
+    );
+    assert!(
+        body.contains("ui::Resp::not_ready()"),
+        "启动期非 boot 请求必须明确 503"
+    );
+    assert!(
+        !body.contains("app.state::<state::AppState>()"),
+        "启动期分支不得直接 state()"
+    );
+}
+
+#[test]
+fn r28_window_shown_before_state_assembly_and_navigate() {
+    // R28：窗口先建（boot 页），开库/修复在其后的装配闭包里跑。
+    // 顺序颠倒会重新引入「进程在、窗口不来」。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    let src = rs_strip_line_comments(&src);
+    let setup = src.find(".setup(|app| {").expect("setup 存在");
+    let after = &src[setup..];
+    let boot_url = after
+        .find("format!(\"{APP_URL}__boot\")")
+        .expect("boot URL 构造");
+    let window = after
+        .find("WebviewWindowBuilder::new(")
+        .expect("主窗口必须先建");
+    let closure = after.find("let bootstrap = move ||").expect("装配闭包");
+    let navigate = after
+        .find("window.navigate(url)")
+        .expect("装配完成后必须跳转真实入口");
+    assert!(
+        boot_url < window && window < closure && closure < navigate,
+        "必须是 boot URL → 建窗口 → 装配闭包 → navigate，实际 {boot_url}/{window}/{closure}/{navigate}"
+    );
+    assert!(
+        after.contains("cfg!(not(feature = \"e2e\")) || e2e_flag(\"CORPMAIL_E2E_BACKGROUND\")"),
+        "生产必须走后台装配，e2e 主链路保留同步分支"
+    );
+}
+
+#[test]
+fn r28_startup_stages_written_to_log_file() {
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    assert!(
+        src.contains("corpmail.startup.log"),
+        "Windows GUI 无控制台，必须有启动诊断日志文件"
+    );
+    assert!(
+        src.contains("startup_log_reset(&anchor)"),
+        "每次启动必须截断诊断日志，只留本次"
+    );
+    let stages = src.matches("startup_log(anchor, started,").count()
+        + src.matches("startup_log(&anchor, started,").count();
+    assert!(
+        stages >= 6,
+        "关键阶段必须逐个打点，实际只有 {stages} 处"
+    );
+}
+
+#[test]
+fn r27_fetch_status_retry_uses_shared_button_style() {
+    // R27 用户反馈：错误态「重试」是裸 button，格式简陋。模板必须复用
+    // .btn.small，CSS 必须有错误行布局，否则会回退到浏览器默认样式。
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest.parent().expect("src-tauri 的父目录是仓库根");
+    let tpl = std::fs::read_to_string(manifest.join("src/templates/fetch_status.html"))
+        .expect("fetch_status.html 可读");
+    assert!(
+        tpl.contains("class=\"btn small fs-retry\""),
+        "重试按钮必须复用 .btn.small 视觉规格"
+    );
+    assert!(
+        tpl.contains("class=\"fs-error-row\""),
+        "错误文案与重试按钮需要同一行布局容器"
+    );
+    let css = std::fs::read_to_string(root.join("ui-dist/app.css")).expect("app.css 可读");
+    assert!(
+        css.contains(".fetch-status .fs-error-row"),
+        "缺少错误行布局 CSS"
+    );
+    assert!(
+        css.contains(".fetch-status .fs-retry"),
+        "缺少重试按钮补丁 CSS"
+    );
+}
+
+#[test]
+fn r27_select_all_entry_unified_inside_batch_menu() {
+    // R27 用户反馈：「选择全部 N 封」位置要三视图统一，全部收进
+    // 「批量操作⋯」菜单。旧实现只把 inbox 放菜单内，sent/draft 常驻顶栏。
+    let tpl = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/templates/mail_list.html"),
+    )
+    .expect("mail_list.html 可读");
+    assert_eq!(
+        tpl.matches(r#"id="ba-select-all""#).count(),
+        1,
+        "跨页全选入口只能有一个模板位置"
+    );
+    let menu_at = tpl
+        .find(r#"class="split-menu" hidden"#)
+        .expect("批量操作菜单存在");
+    let at = tpl.find(r#"id="ba-select-all""#).unwrap();
+    let menu_end = menu_at
+        + tpl[menu_at..]
+            .find("</div>")
+            .expect("批量操作菜单必须有闭合标签");
+    assert!(
+        menu_at < at && at < menu_end,
+        "跨页全选必须位于「批量操作⋯」菜单内，实际 at={at} menu={menu_at}..{menu_end}"
+    );
+}
+
+#[test]
+fn r27_webview_context_menu_disabled() {
+    // R27 用户反馈：禁用 WebView 右键菜单。Tauri 2.12 未暴露 WebView2 原生开关，
+    // 必须在主窗口注入 contextmenu preventDefault，且覆盖内嵌 iframe。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    let src = rs_strip_line_comments(&src);
+    let win = src
+        .find("WebviewWindowBuilder::new(")
+        .expect("主窗口构建存在");
+    let build = src[win..].find(".build()?").expect("主窗口 build 存在") + win;
+    let body = &src[win..build];
+    assert!(
+        body.contains("initialization_script_for_all_frames("),
+        "右键菜单禁用脚本必须覆盖所有 frame"
+    );
+    assert!(
+        body.contains("contextmenu") && body.contains("preventDefault"),
+        "注入脚本必须拦截 contextmenu 并阻止默认菜单"
     );
 }
 
@@ -873,10 +1079,13 @@ fn r25_startup_loads_config_once_and_threads_it_through() {
     // R26 P2：先剥行注释再匹配，避免注释里出现完整调用形态造成假绿/假红。
     let src = rs_strip_line_comments(&src);
     let setup = src.find(".setup(|app| {").expect("setup 存在");
-    let mut body_end = src[setup..]
-        .find("WebviewWindowBuilder::new(")
-        .expect("主窗口创建点");
-    body_end += setup;
+    // R28：窗口改为 setup 里最先建（boot 页），`WebviewWindowBuilder::new`
+    // 不再是装配段的结束标记；配置加载移进其后的 bootstrap 闭包。
+    // 从 setup 起一直取到事件循环注册前，覆盖两条装配分支。
+    let body_end = src[setup..]
+        .find(".on_window_event(|window, event| {")
+        .expect("事件循环注册点")
+        + setup;
     let body = &src[setup..body_end];
     assert_eq!(
         body.matches("conf::load_with_status(").count(),

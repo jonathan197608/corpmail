@@ -29,8 +29,9 @@
             <div class="split ba-more">
                 <button type="button" class="btn small" data-split-toggle aria-label="更多批量操作">批量操作⋯</button>
                 <div class="split-menu" hidden>
-                    {# 跨页全选入口放菜单内：选中后文案较长，留在行内会把顶栏挤换行 #}
-                    {% if folder == 'inbox' %}<a href="#" id="ba-select-all" hidden></a>{% endif %}
+                    {# 跨页「选择全部 N 封」统一放批量操作菜单内：三视图同位置，
+                       选中后文案较长，留在行内会把顶栏挤换行 #}
+                    <a href="#" id="ba-select-all" hidden></a>
                     {% if folder == 'inbox' %}
                     <button type="button" data-batch="read">标已读</button>
                     <button type="button" data-batch="unread">标未读</button>
@@ -40,11 +41,6 @@
                 </div>
             </div>
             <button type="button" class="btn small" id="ba-clear">清空选择</button>
-            {% if folder != 'inbox' %}
-            {# 发件/草稿箱：跨页「选择全部 N 封」为常驻按钮
-               （js 选中后填充文案并显隐，与下拉内入口共用同一 id/逻辑） #}
-            <a href="#" id="ba-select-all" class="btn small" hidden></a>
-            {% endif %}
             <input type="hidden" id="batch-mode" value="ids">
             <input type="hidden" id="batch-exclude" value="[]">
             <input type="hidden" id="ba-folder" value="{{ folder }}">

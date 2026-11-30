@@ -159,6 +159,40 @@ impl Resp {
         }
     }
 
+    /// 启动期 boot 页（R28）：主窗口先于 AppState 创建，协议回调在状态尚未
+    /// 装配时只服务这一条静态响应。不经过模板引擎/数据库，首帧立即可显；
+    /// 后台线程装配完成后由 lib.rs 主动 navigate 到真实入口。
+    /// 样式与 base.html 的 `#boot` 同款，避免两处观感漂移。
+    /// 遮罩必须用 `id="boot"`：E2E `waitBoot()` 以 `#boot` 消失为就绪信号，
+    /// 用 class 会让启动期恒真、在真实页面未就绪时放行（fail-open）。
+    pub fn boot_page() -> Self {
+        const BOOT_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>企业邮箱客户端 · 正在启动</title>
+<style>
+html,body{margin:0;height:100%;background:#f2f4f8;color:#5a6478;
+  font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+#boot{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+  flex-direction:column;gap:14px}
+#boot i{width:34px;height:34px;border-radius:50%;border:3px solid #d3dbe8;
+  border-top-color:#3b6fd4;display:inline-block;animation:bootspin .8s linear infinite}
+@keyframes bootspin{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body><div id="boot"><i></i>正在启动 CorpMail…</div></body>
+</html>"#;
+        Self::html(BOOT_HTML.to_string())
+    }
+
+    /// 启动期非 boot 请求：状态尚未装配，明确 503。
+    /// 不能落到 `app.state::<AppState>()`——那条路径会 panic 穿过 FFI。
+    pub fn not_ready() -> Self {
+        Self::text(503, "CorpMail 正在启动，请稍候…")
+    }
+
     /// 500：协议回调的 panic 兜底（R24 P1）。不让 panic 跨 FFI abort 进程。
     pub fn ffi_panic() -> Self {
         Self::text(500, "服务器内部错误：请求处理异常，请重试")

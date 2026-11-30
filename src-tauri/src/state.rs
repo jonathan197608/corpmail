@@ -831,6 +831,22 @@ impl AppState {
     /// 冷启动完成（主窗口已建好、所有后台线程就绪）后解除临时冻结。
     /// 清静态位是为了让后续 `AppState::open` 不再继承启动期 taint。
     pub fn finish_bootstrap(&self) {
+        // R27 兜底：启动期若已有 worker/协议回调在冻结窗口内写过迁移拦截文案，
+        // 解冻时一并清掉，避免用户一进应用就看到与当前状态矛盾的假报错。
+        // 只在本次确实持有 bootstrap 冻结时清；真实迁移（非启动冻结）留下的
+        // 错误不得被误删。
+        if BOOTSTRAP_FREEZE.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut s = self
+                .fetch_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if s.last_error == MIGRATION_RUNNING_FETCH_MSG
+                || s.last_error == MIGRATION_PENDING_MSG
+            {
+                s.last_error.clear();
+                s.just_finished = false;
+            }
+        }
         self.migration_committed
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.migration_pending

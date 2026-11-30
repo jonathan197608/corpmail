@@ -3175,6 +3175,37 @@ fn r24_bootstrap_freeze_blocks_writes_until_finish() {
 }
 
 #[test]
+fn r27_finish_bootstrap_clears_stale_migration_fetch_error() {
+    // R27：大库启动修复 >2s 时，首收 worker 会在窗口建好前撞上 bootstrap 冻结，
+    // 把「数据迁移进行中」写进 fetch_error。解冻必须清掉这条假错误，
+    // 否则用户进应用看到与当前状态矛盾的报错 + 重试按钮。
+    struct BootGuard(AppState);
+    impl Drop for BootGuard {
+        fn drop(&mut self) {
+            self.0.finish_bootstrap();
+        }
+    }
+
+    let dir = temp_dir("r27-bootstrap-stale-fetch-error");
+    enter_bootstrap_freeze();
+    let state = BootGuard(AppState::open(&dir));
+    state.0.start_fetch();
+    assert_eq!(
+        state.0.fetch_snapshot().last_error,
+        MIGRATION_RUNNING_FETCH_MSG,
+        "冻结期首收必须记录 Running 文案"
+    );
+
+    state.0.finish_bootstrap();
+    assert_eq!(
+        state.0.fetch_snapshot().last_error,
+        "",
+        "解冻后不得残留与当前状态矛盾的迁移报错"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn r24_failed_migration_start_defers_unfreeze_until_writes_drain() {
     // 独立复审 P2：启动失败若立即解冻，已在途的写请求会与新一轮写入交错。
     // 有在途请求时先保持冻结，退场后再自动复位。
