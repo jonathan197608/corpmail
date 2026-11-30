@@ -5,7 +5,7 @@ import { goto, shot, waitBoot, openSplit, waitPaneVisible, waitMailRows, waitTex
 // 数据目录迁移（A6）已移到 95-migration：迁移成功会冻结整个进程的写入（R2），
 // 必须放在主链路最末，否则其后的 04-07 全部写不进去
 // 2026-11-16（T2/T3）：几何断言改 6 tab 循环、控件按 label[for] 取；
-// 发信/收信互斥与关于页内容契约断言；tip 气泡交互改 hover（A16 去 tabindex）
+// 发信/收信互斥与关于页内容契约断言；tip 气泡交互改 hover（R16 去 tabindex）
 describe('03 设置与收件状态', () => {
   it('发信页签：显示当前账号与凭据保管状态（不夹带收信内容）', async () => {
     await goto('/settings/send')

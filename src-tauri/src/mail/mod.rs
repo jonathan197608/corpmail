@@ -31,7 +31,7 @@ pub use recv::{
 pub use recv::{FetchOutcome, store_incoming};
 pub use send::{
     RealSender, SmtpConfig, cancel_scheduled_send, dispatch_due_scheduled, dispatch_one,
-    recover_interrupted_sends, reopen_failed, schedule_send_in,
+    recover_interrupted_sends, reopen_failed, schedule_send_in_with_at,
 };
 
 use crate::err as e;
@@ -771,7 +771,9 @@ pub fn sched_epoch_of(local: &str) -> Option<i64> {
         return None;
     }
     let dt: jiff::civil::DateTime = t.parse().ok()?;
-    let z = dt.to_zoned(local_tz()).ok()?;
+    // R24：定时解析用 fresh 时区，不共享展示缓存（改时区后 5 分钟内展示可能
+    // 仍是旧值，但用户按本地时钟设的发送时刻必须即时按新时区解析）
+    let z = dt.to_zoned(jiff::Zoned::now().time_zone().clone()).ok()?;
     Some(z.timestamp().as_second())
 }
 
@@ -788,13 +790,13 @@ pub fn date_epoch_of(date: &str, end_of_day: bool) -> Option<i64> {
     Some(z.timestamp().as_second())
 }
 
-/// 时区缓存（zoned_of 在列表/详情高频调用；每次 Zoned::now() 读系统时区是浪费）
 /// 本地时区缓存（jiff TimeZone 为 Arc 包裹，clone 仅引用计数）。
-/// TTL 1 小时：长期驻留的应用在系统时区变更（出差/夏令时）后，
-/// 至多 1 小时内所有时间展示切换到新时区，而非永久滞留启动时的时区
+/// TTL 5 分钟（R24）：长期驻留的应用在系统时区变更（出差/夏令时）后，
+/// 时间展示至多滞后 5 分钟切到新时区。civil→epoch 的定时解析不走缓存，
+/// 用 fresh 时区——用户按本地时间设的定时不能因缓存滞后而偏移 1 小时。
 static LOCAL_TZ: std::sync::RwLock<Option<(jiff::tz::TimeZone, i64)>> =
     std::sync::RwLock::new(None);
-const TZ_TTL_SECS: i64 = 3600;
+const TZ_TTL_SECS: i64 = 300;
 
 fn local_tz() -> jiff::tz::TimeZone {
     {

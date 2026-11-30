@@ -2346,3 +2346,77 @@ fn r15_attachment_collision_treats_symlink_as_occupied() {
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
+
+#[test]
+fn r24_timezone_cache_ttl_short_and_sched_uses_fresh_zone() {
+    // R24：展示缓存 TTL 缩到 5 分钟；定时解析（civil→epoch）用 fresh 时区，
+    // 不共享展示缓存——否则改时区后用户按本地时钟设的定时会偏移。
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mail/mod.rs"),
+    )
+    .expect("mail/mod.rs 可读");
+    let ttl: i64 = src
+        .split("const TZ_TTL_SECS: i64 = ")
+        .nth(1)
+        .and_then(|s| s.split(';').next())
+        .and_then(|s| s.trim().parse().ok())
+        .expect("TTL 常量存在");
+    assert!(ttl <= 300, "时区缓存 TTL 须 <= 300 秒，实际 {ttl}");
+    let start = src.find("pub fn sched_epoch_of(").expect("sched_epoch_of 存在");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+    assert!(
+        body.contains("jiff::Zoned::now().time_zone()"),
+        "定时解析须用 fresh 时区：{body}"
+    );
+    assert!(
+        !body.contains("local_tz()"),
+        "定时解析不得用展示缓存时区：{body}"
+    );
+}
+
+#[test]
+fn r24_quick_check_detects_healthy_db() {
+    // R24 D3：PRAGMA quick_check 健康库返回 ok；db::open 后写标记文件供 UI 提示。
+    let dir = std::env::temp_dir().join(format!("mbx-qc-r24-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("corpmail.db");
+    let conn = crate::db::open(&db_path).unwrap();
+    assert!(crate::db::quick_check_report(&conn).is_ok(), "健康库须通过 quick_check");
+    assert!(
+        !crate::db::check_failed_marker(&db_path).exists(),
+        "健康库不得留损坏标记"
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r24_quick_check_runs_once_per_path_per_process() {
+    // 独立复审 P2：notify::on_fetch_finished 每轮收件都 db::open，
+    // quick_check 必须在同路径首次成功检查后短路，不能全库反复扫。
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db.rs"),
+    )
+    .expect("db.rs 可读");
+    let start = src
+        .find("fn quick_check_once(")
+        .expect("quick_check_once 存在");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    let guard = body
+        .find("if set.contains(&key)")
+        .expect("同路径须短路已检查项");
+    let check = body
+        .find("quick_check_report(conn)")
+        .expect("未检查路径才执行 quick_check");
+    assert!(
+        guard < check,
+        "必须先查已检查集合再跑 quick_check：{body}"
+    );
+    assert!(
+        body.contains("QUICK_CHECKED"),
+        "每进程检查集合必须存在，避免每轮收件全库扫描"
+    );
+}

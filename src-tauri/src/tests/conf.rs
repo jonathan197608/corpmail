@@ -328,3 +328,37 @@ fn prune_broken_backups_orders_suffix_numerically() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn r24_broken_fallback_recovers_data_dir_pointer() {
+    // R24 D6：配置损坏备份自愈时，须从备份原文逐行恢复 data_dir_override，
+    // 否则向导保存会把唯一指针永久覆盖。
+    let anchor = std::env::temp_dir().join(format!("mbx-conf-r24-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&anchor);
+    std::fs::create_dir_all(&anchor).unwrap();
+    let data_dir = anchor.join("custom-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let cfg = anchor.join(CONFIG_FILE);
+    // TOML 整体损坏（缺右括号），但 data_dir 行完好
+    std::fs::write(
+        &cfg,
+        format!("data_dir_override = \"{}\"\naccount_prefix = [broken\n", data_dir.display()),
+    )
+    .unwrap();
+    let (map, recovered) = load_with_status(&anchor).unwrap();
+    assert_eq!(
+        map.get(keys::DATA_DIR).map(String::as_str),
+        Some(data_dir.to_string_lossy().as_ref()),
+        "损坏配置须恢复数据目录指针：{map:?}"
+    );
+    assert!(recovered, "本次确实走了损坏自愈才允许置横幅");
+    assert!(has_broken_backup(&anchor), "原文须留备份");
+
+    // 独立复审 P2：修好后再次启动，历史备份仍在，但不能再误报损坏。
+    save(&anchor, &map).unwrap();
+    let (_, recovered_again) = load_with_status(&anchor).unwrap();
+    assert!(
+        !recovered_again,
+        "健康配置不得因历史 broken-* 备份长期显示损坏横幅"
+    );
+}

@@ -226,7 +226,18 @@ pub fn enqueue_draft(state: &AppState, id: i64) -> bool {
 /// 返回是否设置成功（仅 draft 态可设：已入队/已发送的不动，幂等）。
 /// 第十轮 P1-2：写故障必须与「并发下已被他人入队」的 Ok(false) 区分——
 /// 旧实现 unwrap_or(false) 让 compose_send 误报成功，邮件永久滞留 draft。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn schedule_send_in(state: &AppState, id: i64, secs: i64) -> Result<bool, String> {
+    schedule_send_in_with_at(state, id, secs).map(|v| v.is_some())
+}
+
+/// 与 `schedule_send_in` 同语义，但成功时返回实际写入的 `scheduled_at`（epoch 秒）。
+/// 供发送跳转 URL 携带绝对时间，让前端倒计时从服务端起算而非渲染起算（R24 D8）。
+pub fn schedule_send_in_with_at(
+    state: &AppState,
+    id: i64,
+    secs: i64,
+) -> Result<Option<i64>, String> {
     let at = now_epoch() + secs.max(1);
     state.with_conn(|conn| {
         conn.execute(
@@ -234,7 +245,7 @@ pub fn schedule_send_in(state: &AppState, id: i64, secs: i64) -> Result<bool, St
              WHERE id = ?1 AND status = 'draft'",
             rusqlite::params![id, at],
         )
-        .map(|n| n == 1)
+        .map(|n| if n == 1 { Some(at) } else { None })
         .map_err(e)
     })
 }

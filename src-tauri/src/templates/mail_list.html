@@ -3,6 +3,10 @@
    以 #list-area 为目标整体换入，顶栏「共 N 封」计数随之更新 #}
 {% import "icons.html" as ic %}
 <div id="list-area">
+    {# R24 D6/D7/D3：启动期异常横幅（配置损坏自愈/目录回退/DB 完整性） #}
+    {% if startup_notice %}
+    <div class="startup-notice" role="status">{{ startup_notice }}</div>
+    {% endif %}
     {% if list_error %}
     {# 查询失败不再伪装成「空列表」：给出原因与重试（重试 = 重载当前页） #}
     <div class="list-error" role="alert">

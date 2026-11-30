@@ -969,6 +969,27 @@ document.addEventListener('DOMContentLoaded', mbxRefetchToggle);
 // 面板/每页选择器一律不动。整段换 #list-area 会把「输入了但没提交」的搜索词、
 // 光标位置、已展开的高级面板全部抹掉——后台收取完成时用户正在打字就会被清空。
 // --- C15 list refresh core START ---
+// R24：刷新代次——快速连点侧栏/搜索时，慢响应后到会覆盖新筛选结果。
+// 每次刷新 ++seq，只有最后一次的响应允许更新 DOM 与派发重建事件。
+var mbxRefreshSeq = 0;
+var MBX_REFRESH_SEQ_HEADER = 'X-CorpMail-Refresh-Seq';
+var mbxRefreshSwapGuardBound = false;
+// 代次只写在 `.then()` 里不够：htmx 在 Promise resolve **之前**已经把旧响应
+// swap 进 DOM。必须在 beforeSwap 阶段就把过期响应挡掉，否则用户看到的是旧
+// 筛选结果，即使后续不再同步 total/勾选也无法恢复。
+function mbxRefreshBeforeSwap(evt) {
+    var d = evt.detail || {};
+    var cfg = d.requestConfig || {};
+    var headers = cfg.headers || {};
+    var seq = Number(headers[MBX_REFRESH_SEQ_HEADER]
+        || headers[MBX_REFRESH_SEQ_HEADER.toLowerCase()] || 0);
+    if (seq > 0 && seq !== mbxRefreshSeq) d.shouldSwap = false;
+}
+function mbxRefreshBindSwapGuard() {
+    if (mbxRefreshSwapGuardBound || !document.body || !document.body.addEventListener) return;
+    document.body.addEventListener('htmx:beforeSwap', mbxRefreshBeforeSwap);
+    mbxRefreshSwapGuardBound = true;
+}
 // C15 core（纯函数 + 刷新入口，供 e2e/unit/list-refresh.test.mjs 用 Node vm 驱动）：
 // ① 刷新 URL 必须带上「输入了但没提交」的搜索词，否则框里有词、列表却是全部邮件；
 //    同时清掉 URL 里已过期的 q，避免框已清空仍按旧词过滤。
@@ -1016,15 +1037,23 @@ function mbxBatchSelectionParams(stateBox, params) {
 
 function mbxRefreshList() {
     if (!document.getElementById('list-area')) return;
+    mbxRefreshBindSwapGuard();
+    // R24：递增代次，闭包只认自己的序号——过期响应不得改 DOM/派发事件
+    var my = ++mbxRefreshSeq;
     var box = document.querySelector('form.search input[name="q"]');
     var q = box ? (box.value || '').trim() : '';
     // 行片段不回隐藏域：批量栏的 q 必须与本次实际筛选一致，否则提交时按旧
     // 关键词作用到用户看不见的行（「已选 N 封」却无行勾选的同类问题）
     var baQ = document.getElementById('ba-q');
     if (baQ) baQ.value = q;
+    var headers = {};
+    headers[MBX_REFRESH_SEQ_HEADER] = String(my);
     return htmx.ajax('GET', '/list/rows' + mbxRefreshQuery(location.search, q), {
-        target: '#mail-list', swap: 'outerHTML'
+        target: '#mail-list', swap: 'outerHTML', headers: headers
     }).then(function () {
+        // R24：代次不符 = 已有更新的刷新发出，本次响应作废（htmx 已 swap，
+        // 但 total 同步与勾选重建不能基于旧结果执行）
+        if (my !== mbxRefreshSeq) return;
         // 计数由响应里的 OOB 片段更新；批量栏跨页全选的 total 同步跟上
         var list = document.getElementById('mail-list');
         var total = document.getElementById('ba-total');
@@ -1136,13 +1165,25 @@ function mbxUndoCountdownShouldPoll(left, undoPending) {
 /**
  * 撤销 toast 核心（依赖全部经 env 注入，Node vm 可驱动真实分支）。
  * env: { doc, htmx, fetch, setInterval, clearInterval, setTimeout, now,
- *        escapeHtml, icon, onFetchDone, toast }
+ *        escapeHtml, icon, onFetchDone, toast, scheduledAt }
+ * scheduledAt 为服务端 scheduled_at（epoch 秒）。R24 D8：倒计时从服务端时间
+ * 起算——旧实现恒从渲染时刻起算 8s，慢渲染时后端窗口尚在，按钮却提前失效。
+ * 无 scheduledAt（旧链接/单测）时回退 8s 口径。
  */
 function mbxUndoToastCore(id, env) {
     var doc = env.doc;
     var UNDO_SECS = 8;
-    var left = UNDO_SECS;
+    var started = env.now();
+    var left;
+    if (env.scheduledAt && env.scheduledAt > 0) {
+        // 后端窗口 9s，前端按服务端 scheduled_at 算剩余（含已流逝的渲染时间）。
+        // 下限 0：慢到窗口已过时不再显示负数。
+        left = Math.max(0, Math.ceil(env.scheduledAt - started / 1000));
+    } else {
+        left = UNDO_SECS;
+    }
     var undoPending = false;
+    var undoSeq = 0;
     var pollStarted = false;
     var timer = null;
     var toast = doc.createElement('div');
@@ -1155,7 +1196,6 @@ function mbxUndoToastCore(id, env) {
     undo.className = 'btn small toast-undo';
     undo.textContent = '撤销发送';
 
-    var started = env.now();
     var settle = function (text, cls, stayMs, icon) {
         toast.className = 'toast ' + cls;
         toast.innerHTML = (icon ? env.icon[icon] + ' ' : '') + env.escapeHtml(text);
@@ -1188,7 +1228,9 @@ function mbxUndoToastCore(id, env) {
     };
     // 撤销请求结束（成功/失败）：清在途标志。窗口已过 → 补转 poll 查真实状态
     // （邮件多半已发出，重试无意义）；窗口未过 → 失败时恢复按钮可重试（审计 R50）。
-    var undoFinished = function (ok) {
+    var undoFinished = function (ok, seq) {
+        // 同一 toast 上重复/迟到响应不得互相改写状态（URL 过期重放场景）。
+        if (seq !== undoSeq) return;
         undoPending = false;
         if (mbxUndoCountdownShouldPoll(left, false)) {
             if (!ok && env.toast) env.toast('撤销发送失败，请稍后在发件箱确认', 'err', 6000);
@@ -1202,18 +1244,21 @@ function mbxUndoToastCore(id, env) {
         }
     };
     undo.addEventListener('click', function () {
+        var seq = ++undoSeq;
         undo.disabled = true;
         undoPending = true;
         // 服务端 409（迁移冻结期）/窗口已过/网络异常都会 reject
         var p = env.htmx.ajax('POST', '/emails/' + id + '/undo-send', {
             target: 'body', swap: 'none',
         });
-        p.then(function () { undoFinished(true); }, function () { undoFinished(false); });
+        p.then(function () { undoFinished(true, seq); }, function () { undoFinished(false, seq); });
     });
     toast.appendChild(undo);
     var slot = doc.getElementById('toast');
     if (!slot) return;
     slot.appendChild(toast);
+    // 过期 URL（刷新/慢渲染导致窗口已过）不要让用户看到一个必然失败的撤销按钮。
+    if (mbxUndoCountdownShouldPoll(left, false)) startPoll();
 
     timer = env.setInterval(function () {
         left -= 1;
@@ -1231,11 +1276,15 @@ function mbxUndoToastCore(id, env) {
     var params = new URLSearchParams(location.search);
     var id = params.get('just_sent');
     if (!id || !document.getElementById('list-area')) return;
+    // R24 D8：服务端 scheduled_at 一并消费并从 URL 清除，避免刷新重复起算。
+    var scheduledAt = Number(params.get('scheduled_at')) || 0;
     params.delete('just_sent');
+    params.delete('scheduled_at');
     var clean = params.toString();
     history.replaceState(null, '', location.pathname + (clean ? '?' + clean : ''));
     if (!document.getElementById('toast')) return;
     mbxUndoToastCore(id, {
+        scheduledAt: scheduledAt,
         doc: document,
         htmx: htmx,
         fetch: fetch,
@@ -1742,9 +1791,19 @@ function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
             // 身份判定必须带 token：只认本路请求，避免并发串线
             if (p.indexOf('/compose/autosave') < 0 || p.indexOf('__at=' + token) < 0) return;
             var xhr = d.xhr;
+            // R24 D1：ok:false 时后端可带 error 文案（撤销窗口内拒改正文），
+            // 透传给 trigger 显示，避免用户只看到笼统的「自动保存失败」。
+            var err = '';
+            if (!mbxAutosaveRespOk(xhr) && xhr && xhr.responseText) {
+                try {
+                    var body = JSON.parse(xhr.responseText);
+                    if (body && body.error) err = String(body.error);
+                } catch (e) { /* 非 JSON：保留空串，用通用文案 */ }
+            }
             finish({
                 ok: mbxAutosaveRespOk(xhr),
-                status: xhr ? xhr.status : 0
+                status: xhr ? xhr.status : 0,
+                error: err
             });
         }
         doc.body.addEventListener('htmx:afterRequest', onDone);
@@ -1869,8 +1928,10 @@ function mbxMigAfterFlush(flush, actions) {
             var hint = document.getElementById('autosave-hint');
             if (!hint) return;
             if (!r.ok) {
-                // 第十一轮 P1-2：失败必须可见——此前只 return，用户误以为在保存
-                hint.innerHTML = '<span class="autosave-err">自动保存失败，内容仍在编辑框，请手动存草稿</span>';
+                // 第十一轮 P1-2：失败必须可见——此前只 return，用户误以为在保存。
+                // R24 D1：撤销窗口内拒改正文带专属文案，提示先撤销。
+                var msg = r.error || '自动保存失败，内容仍在编辑框，请手动存草稿';
+                hint.innerHTML = '<span class="autosave-err">' + escapeHtml(msg) + '</span>';
                 return;
             }
             // 第十二轮回归：skipped 提示由此处统一渲染。handler 内早先直接写
@@ -1894,15 +1955,29 @@ function mbxMigAfterFlush(flush, actions) {
         }, DELAY_MS);
     }
 
+    // R24 D1：记录本标签页最后一次编辑时刻（epoch 毫秒）。发送后另一标签页
+    // 继续编辑时该时间 > 发送时刻（scheduled_at - 9），后端据此拒绝对投递
+    // 正文的覆盖；发送前发起的在途请求时间更早，正常放行（R15 语义）。
+    function markEditTime(form) {
+        if (!form) return;
+        var f = form.querySelector('input[name="form_edit_at"]');
+        if (f) {
+            // 不派发 input：本监听器自身就是在 input 里触发的，再派发会递归；
+            // snapshot 每次实时 new FormData(form)，无需事件通知也能取到新值。
+            f.value = String(Date.now());
+        }
+    }
     document.body.addEventListener('input', function (ev) {
         var form = composeForm();
         if (!form || !form.contains(ev.target)) return;
+        markEditTime(form);
         schedule();
     });
     // select 等不冒泡 input 的控件兜底
     document.body.addEventListener('change', function (ev) {
         var form = composeForm();
         if (!form || !form.contains(ev.target)) return;
+        markEditTime(form);
         schedule();
     });
 })();

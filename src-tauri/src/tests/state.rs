@@ -2934,3 +2934,302 @@ fn switch_first_run_rollback_lists_three_db_files() {
         assert!(rollback.contains(f), "回滚块须显式清除 {f}：{rollback}");
     }
 }
+
+#[test]
+fn r24_store_password_never_holds_store_lock_into_keychain() {
+    // R24 P1：keychain 授权弹窗是慢操作，必须在取全局 store 锁之前完成。
+    // 运行时读源码（非 include_str!，避免变异期缓存）：断 prepare 在 lock 之前，
+    // 且持锁段只调 store_commit（不再碰 keychain）。
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/state.rs"),
+    )
+    .expect("state.rs 可读");
+    let start = src
+        .find("pub fn store_password(&self, account: &str, password: &str)")
+        .expect("store_password 存在");
+    let body = &src[start..];
+    let body = &body[..body.find("\n    }").unwrap_or(body.len())];
+    let write_lock = body
+        .find("self.password_write.lock()")
+        .expect("并发改密必须由专用锁串行化");
+    let prepare = body
+        .find("crate::secrets::store_prepare(account, password)")
+        .expect("必须先无锁 prepare");
+    let fallback = body
+        .find("StorePhase::KeyfileFallback")
+        .expect("回退分支必须单独处理");
+    let begin = body
+        .find("crate::secrets::keyfile_fallback_begin(")
+        .expect("回退第一段必须先写 enc:");
+    let delete = body
+        .find("crate::secrets::keyfile_fallback_delete(")
+        .expect("回退第二段必须在锁外删 keychain");
+    let rollback = body
+        .find("crate::secrets::keyfile_fallback_rollback(")
+        .expect("删除失败须回滚 enc:");
+    assert!(
+        write_lock < prepare && prepare < fallback && fallback < begin && begin < delete && delete < rollback,
+        "顺序必须是 password_write → prepare → 回退 begin → delete → rollback，实际 {body}"
+    );
+    assert!(
+        !body[begin..delete].contains("self.store.lock()"),
+        "写 enc: 与删 keychain 之间不得取全局 store 锁：{body}"
+    );
+    let lock = body.find("self.store.lock()").expect("非回退路径需持锁 commit");
+    let commit = body
+        .find("crate::secrets::store_commit(")
+        .expect("取锁后必须走 commit");
+    assert!(lock < commit, "取锁后必须走 commit：{body}");
+}
+
+#[test]
+fn r24_store_commit_keyfile_fallback_keeps_rollback_order() {
+    // R24 独立复审 P2：回退仍需「读 prev → 写 enc: → 锁外删旧 keychain →
+    // 失败回滚」的顺序，任何一步失败都至少留一份可用密码。
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/secrets.rs"),
+    )
+    .expect("secrets.rs 可读");
+    let begin = src
+        .find("pub fn keyfile_fallback_begin(")
+        .expect("回退第一段存在");
+    let begin_body = &src[begin..];
+    let begin_body = &begin_body[..begin_body.find("\n}").unwrap_or(begin_body.len())];
+    let prev = begin_body.find("let prev =").expect("必须先快照 prev");
+    let write = begin_body.find("keyfile_store(").expect("再写 enc:");
+    assert!(prev < write, "必须先快照再写 enc:：{begin_body}");
+
+    let delete = src
+        .find("pub fn keyfile_fallback_delete(")
+        .expect("锁外删除段存在");
+    let delete_body = &src[delete..];
+    let delete_body = &delete_body[..delete_body.find("\n}").unwrap_or(delete_body.len())];
+    assert!(
+        delete_body.contains("keychain_delete_credential("),
+        "删除段必须真调 keychain：{delete_body}"
+    );
+
+    let state = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/state.rs"),
+    )
+    .expect("state.rs 可读");
+    let start = state
+        .find("pub fn store_password(&self, account: &str, password: &str)")
+        .expect("store_password 存在");
+    let body = &state[start..];
+    let body = &body[..body.find("\n    }").unwrap_or(body.len())];
+    let begin_call = body
+        .find("crate::secrets::keyfile_fallback_begin(")
+        .expect("第一段调用存在");
+    let delete_call = body
+        .find("crate::secrets::keyfile_fallback_delete(")
+        .expect("第二段调用存在");
+    let rollback_call = body
+        .find("crate::secrets::keyfile_fallback_rollback(")
+        .expect("删除失败须回滚");
+    assert!(
+        begin_call < delete_call && delete_call < rollback_call,
+        "回退顺序必须是 begin → 锁外 delete → 失败 rollback，实际 {body}"
+    );
+}
+
+#[test]
+fn r24_migration_waits_for_inflight_side_effect_requests() {
+    // R24 D4：冻结入口判定之后、快照落盘之前，还有已放行的写请求在跑。
+    // 迁移必须等它们退场，否则其写入落在旧库、重启后凭空消失。
+    let base = temp_dir("r24-http-fence");
+    let anchor = base.join("anchor");
+    std::fs::create_dir_all(&anchor).unwrap();
+    let state = std::sync::Arc::new(AppState::open(&anchor));
+    let dest = base.join("moved");
+
+    let in_flight = state.enter_side_effect(true);
+    assert_eq!(state.side_effect_inflight(), 1, "前置：模拟已在途的写请求");
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&done);
+    let s = std::sync::Arc::clone(&state);
+    let d = dest.clone();
+    let worker = std::thread::spawn(move || {
+        let out = s.move_data_dir(d.to_str().unwrap());
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        out
+    });
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(
+        !done.load(std::sync::atomic::Ordering::SeqCst),
+        "写请求未退场时不得落盘"
+    );
+    assert!(!dest.join("corpmail.db").exists(), "快照不得提前生成");
+
+    drop(in_flight);
+    assert_eq!(state.side_effect_inflight(), 0);
+    let out = worker.join().expect("迁移线程不得 panic");
+    assert!(out.is_ok(), "请求退场后应正常迁移：{out:?}");
+    assert!(dest.join("corpmail.db").exists(), "退场后应生成快照");
+    assert!(state.migration_pending(), "成功后冻结保持到重启");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn r24_migration_aborts_when_freeze_is_lost_before_commit() {
+    // R24 D4：等待期间若本轮已解冻（失败/取消）或另一轮已提交，
+    // 二次 fence 必须放弃本次落盘，绝不覆盖新库。
+    let base = temp_dir("r24-http-fence-cancel");
+    let anchor = base.join("anchor");
+    std::fs::create_dir_all(&anchor).unwrap();
+    let state = std::sync::Arc::new(AppState::open(&anchor));
+    let dest = base.join("moved");
+
+    // 模拟 A6：协议线程已提前冻结并置进行中，后台线程才进入 migrate_impl
+    state
+        .migration_pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    state
+        .migration_committed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    state
+        .migration_in_progress
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let in_flight = state.enter_side_effect(true);
+    let s = std::sync::Arc::clone(&state);
+    let d = dest.clone();
+    let worker = std::thread::spawn(move || s.move_data_dir(d.to_str().unwrap()));
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    state
+        .migration_pending
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(in_flight);
+
+    let err = worker
+        .join()
+        .expect("迁移线程不得 panic")
+        .expect_err("冻结位丢失必须放弃迁移");
+    assert_eq!(err, MIGRATION_CANCELLED_MSG, "取消文案应走统一常量");
+    assert!(!state.migration_pending(), "放弃后不得留下冻结位");
+    assert!(!dest.join("corpmail.db").exists(), "取消后不得落盘");
+    state
+        .migration_in_progress
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn r24_migrate_impl_fences_http_idle_twice_before_snapshot() {
+    // 静态护栏：两次等 HTTP 空闲 + 冻结位复核必须全部位于 migrate_snapshot 之前。
+    // 运行时读源码（变异期 include_str! 会缓存旧内容）。
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/state.rs"),
+    )
+    .expect("state.rs 可读");
+    let start = src.find("fn migrate_impl(").expect("migrate_impl 存在");
+    let end = src[start..]
+        .find("/// 迁移冻结期判定")
+        .map(|p| start + p)
+        .unwrap_or(src.len());
+    let body = &src[start..end];
+    let wait = "wait_side_effect_idle(MIGRATION_HTTP_WAIT)";
+    assert_eq!(
+        body.matches(wait).count(),
+        2,
+        "提交前须两次等写请求退场（收件轮前后各一次）"
+    );
+    let last_wait = body.rfind(wait).unwrap();
+    let fence = body
+        .find("MIGRATION_CANCELLED_MSG")
+        .expect("须二次确认冻结位");
+    let snapshot = body.find("self.migrate_snapshot(").expect("存在快照落盘");
+    assert!(
+        last_wait < fence && fence < snapshot,
+        "顺序必须是等 HTTP → 二次确认冻结位 → 快照，实际 {body}"
+    );
+}
+
+#[test]
+fn r24_bootstrap_freeze_blocks_writes_until_finish() {
+    // 独立复审 P1：冷启动 setup 期间的 AppState 必须冻结写入，
+    // 否则自定义目录降级重试时协议回调会把邮件写进即将丢弃的锚点库。
+    struct BootGuard(AppState);
+    impl Drop for BootGuard {
+        fn drop(&mut self) {
+            self.0.finish_bootstrap();
+        }
+    }
+
+    let dir = temp_dir("r24-bootstrap-freeze");
+    enter_bootstrap_freeze();
+    let state = BootGuard(AppState::open(&dir));
+    assert!(state.0.migration_pending(), "启动期必须冻结写入");
+    assert!(state.0.migration_in_progress(), "启动期按 Running 文案提示");
+    assert_eq!(state.0.migration_block_msg(), MIGRATION_RUNNING_MSG);
+
+    state.0.finish_bootstrap();
+    assert!(!state.0.migration_pending(), "窗口就绪后必须解冻");
+    assert!(!state.0.migration_in_progress());
+    assert!(
+        !BOOTSTRAP_FREEZE.load(std::sync::atomic::Ordering::SeqCst),
+        "静态 taint 必须清掉，后续 AppState::open 不得继承"
+    );
+    let after = AppState::open(&dir);
+    assert!(!after.migration_pending(), "后开的库不应继承启动冻结");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r24_failed_migration_start_defers_unfreeze_until_writes_drain() {
+    // 独立复审 P2：启动失败若立即解冻，已在途的写请求会与新一轮写入交错。
+    // 有在途请求时先保持冻结，退场后再自动复位。
+    let base = temp_dir("r24-start-fail-drain");
+    let anchor = base.join("anchor");
+    let dest = base.join("moved");
+    std::fs::create_dir_all(&anchor).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    let state = std::sync::Arc::new(AppState::open(&anchor));
+    state.set_migration_executor(std::sync::Arc::new(|_| Err("模拟启动失败".into())));
+
+    let in_flight = state.enter_side_effect(true);
+    let err = state
+        .start_migration(dest.to_str().unwrap())
+        .expect_err("executor 失败必须回传");
+    assert!(err.contains("自动解除"), "需告知用户稍后自动恢复：{err}");
+    assert!(
+        state.migration_pending() && state.migration_in_progress(),
+        "在途写请求未退场前不得解冻"
+    );
+    drop(in_flight);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while (state.migration_pending() || state.migration_in_progress())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !state.migration_pending() && !state.migration_in_progress(),
+        "请求退场后必须自动解冻"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn r24_healthy_config_with_old_backup_has_no_notice() {
+    // 独立复审 P2：历史 broken-* 备份会保留，健康配置启动不得误报损坏。
+    let dir = temp_dir("r24-conf-no-false-notice");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut cfg = crate::conf::ConfigMap::new();
+    cfg.insert(keys::DATA_DIR.to_string(), data.to_string_lossy().into_owned());
+    save(&dir, &cfg).unwrap();
+    std::fs::write(
+        dir.join("corpmail.toml.broken-1700000000-000000000-1"),
+        "历史备份",
+    )
+    .unwrap();
+
+    let state = AppState::open(&dir);
+    assert_eq!(
+        state.startup_notice(),
+        None,
+        "本次配置健康时不得因历史备份误报损坏"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

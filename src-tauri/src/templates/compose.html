@@ -23,6 +23,9 @@
 
             <form hx-post="/compose/draft" hx-trigger="submit throttle:500ms" hx-disabled-elt="find button[type=submit]">
                 <input type="hidden" name="draft_id" value="{{ draft_id }}">
+                {# R24 D1：用户最后编辑时刻（epoch 秒），由 app.js 在 input/change 时 #}
+                {# 写入。后端据此区分「发送前在途编辑」（放行）与「发送后覆盖正文」（拒绝）。 #}
+                <input type="hidden" name="form_edit_at" id="form-edit-at" value="0">
                 <input type="hidden" name="in_reply_to" value="{{ in_reply_to }}">
                 <input type="hidden" name="forward_from" value="{{ forward_from }}">
                 {# 作为附件转发（B6）：源邮件 id + .eml 文件名（首次保存时生成并附加） #}

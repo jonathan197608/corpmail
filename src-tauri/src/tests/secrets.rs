@@ -27,6 +27,28 @@ fn cleanup(path: &Path) {
     }
 }
 
+/// 三段式拼接（与 `AppState::store_password` 同顺序）：prepare 无锁，
+/// keyfile 回退的 keychain 删除也在无锁段，只有 enc:/缓存操作持 conn。
+fn store(
+    conn: &Connection,
+    key_file: &Path,
+    account: &str,
+    password: &str,
+) -> Result<bool, String> {
+    let phase = store_prepare(account, password);
+    if phase == StorePhase::KeyfileFallback {
+        let prev = keyfile_fallback_begin(conn, key_file, account, password)?;
+        if let Err(e) = keyfile_fallback_delete(account) {
+            keyfile_fallback_rollback(conn, account, prev);
+            return Err(format!(
+                "钥匙串中仍存有旧密码且无法清除，本次修改未保存（{e}）。请解锁钥匙串或授权后重试"
+            ));
+        }
+        return keyfile_fallback_finish(conn, account, password);
+    }
+    store_commit(conn, key_file, account, password, phase)
+}
+
 #[test]
 fn keyfile_roundtrip() {
     let c = conn();
@@ -585,4 +607,33 @@ fn r14_missing_key_file_refuses_new_key_when_ciphertext_exists() {
         "旧密文必须仍在库中（找回原 key 文件后可解）"
     );
     cleanup(&kf);
+}
+
+#[test]
+fn r24_state_store_password_uses_unlocked_keyfile_fallback() {
+    // 独立复审 P2：状态层必须走分段 API。若把 KeyfileFallback 塞回持锁
+    // store_commit，keychain 写失败改密会直接 Err，用户无法保存新密码。
+    let dir = std::env::temp_dir().join(format!("mbx-state-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = crate::state::AppState::open(&dir);
+    let account = "r24-state-fallback@chinatelecom.cn";
+    let g = fake_keyring::Guard::install();
+    g.preset(account, "P1");
+    g.make_set_fail();
+    cache_drop(account);
+
+    let degraded = state.store_password(account, "P2").unwrap();
+    assert!(degraded, "keychain 写失败须走 keyfile 回退");
+    assert_eq!(g.entry(account), None, "旧条目必须已清");
+    cache_drop(account);
+    let got = state.retrieve_password(account);
+    assert_eq!(
+        got,
+        GetResult::Keyfile("P2".into()),
+        "回退后必须能读回新密码：{got:?}"
+    );
+    drop(g);
+    cache_drop(account);
+    let _ = std::fs::remove_dir_all(&dir);
 }

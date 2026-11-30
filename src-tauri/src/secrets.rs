@@ -341,72 +341,95 @@ fn cache_drop(account: &str) {
         .remove(account);
 }
 
-/// 存储密码：keychain 优先，写失败自动走 keyfile 回退。
-/// 返回是否发生降级（调用方据此在设置页提示）。成功后立即刷新缓存，
-/// 保证本进程后续读取拿到新密码而不是旧缓存。
+/// 存储密码的「无锁阶段」（R24 P1）：完成所有 keychain 慢操作（授权弹窗、
+/// 解锁等待），产出描绘后续 DB 动作的最小状态。**绝不能持 store 锁调用**——
+/// 授权窗口可能等几秒到无限久，持锁会把收件/发信/列表一起冻结。
 ///
-/// `key_file`：回退密钥文件路径（锚点目录）。只有走回退分支才会被创建。
-///
-/// 测试二进制短路 keychain（见 `skip_keychain`）；FakeKeyring 激活时例外
-pub fn store(
+/// 返回 `StorePhase` 交给 `store_commit` 在持锁段完成落库/回滚。
+pub fn store_prepare(account: &str, password: &str) -> StorePhase {
+    if !keychain_active() {
+        return StorePhase::Keyfile;
+    }
+    // 常规写入与回退删除都是可能弹授权框的慢操作，必须在 store 锁外。
+    // R14 顺序由三段式分段保持：先持锁写 enc:（拿到 prev），再锁外删旧
+    // keychain 条目，失败时最后持锁回滚 enc:——任何一步失败都至少留一份密码。
+    match keychain_set_password(account, password) {
+        Ok(()) => StorePhase::KeychainWritten,
+        Err(_) => StorePhase::KeyfileFallback,
+    }
+}
+
+/// `store_prepare` 的产出：把「慢的 keychain 段」与「快的 DB 段」分开。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorePhase {
+    /// keychain 不可用（测试短路）：直接走 keyfile
+    Keyfile,
+    /// keychain 写入成功：持锁清掉遗留 enc: 密文
+    KeychainWritten,
+    /// keychain 写失败：持锁走「写 enc: → 删旧条目 → 失败回滚」回退
+    KeyfileFallback,
+}
+
+/// 存储密码的「持锁阶段」：只做 DB 读写与缓存更新，不碰慢 keychain 写入。
+/// 调用方必须持有 `AppState::password_write_lock` 覆盖 prepare→commit 全程，
+/// 否则两次改密交错会让旧密码快照覆盖新密码（独立复审 P1）。
+/// 返回是否发生 keyfile 降级（设置页据此提示）。
+pub fn store_commit(
     conn: &Connection,
     key_file: &Path,
     account: &str,
     password: &str,
+    phase: StorePhase,
 ) -> Result<bool, String> {
-    if keychain_active() {
-        return store_keychain(conn, key_file, account, password);
+    match phase {
+        StorePhase::KeychainWritten => finish_keychain_store(conn, account, password),
+        StorePhase::Keyfile => {
+            keyfile_store(conn, key_file, account, password).map_err(|e| e.to_string())?;
+            cache_put(account, GetResult::Keyfile(password.to_string()));
+            Ok(true)
+        }
+        // 生产路径（AppState::store_password）必须走下面的三段式分段 API，
+        // 不允许在这里带着 store 锁进入 keychain 删除。保留分支只为给出明确
+        // 误用提示，避免将来有人把 KeyfileFallback 重新塞回持锁 commit。
+        StorePhase::KeyfileFallback => Err(
+            "KeyfileFallback 必须走 keyfile_fallback_begin/delete/finish 三段式".to_string(),
+        ),
     }
-    keyfile_store(conn, key_file, account, password).map_err(|e| e.to_string())?;
+}
+
+/// 回退第一段（持 store 锁）：保存 prev 快照并先写 enc:。
+/// 写失败时旧 keychain 条目原样，用户密码不丢。
+pub fn keyfile_fallback_begin(
+    conn: &Connection,
+    key_file: &Path,
+    account: &str,
+    password: &str,
+) -> Result<Option<String>, String> {
+    let enc_key = format!("enc:{account}");
+    let prev = db::settings::get(conn, &enc_key).map_err(|e| e.to_string())?;
+    keyfile_store(conn, key_file, account, password)
+        .map_err(|e| format!("回退密钥保存失败，钥匙串旧密码保持不变（{e}）"))?;
+    Ok(prev)
+}
+
+/// 回退第二段（**无 store 锁**）：删除旧 keychain 条目，可能弹系统授权框。
+/// 决策依据是删除结果而非「旧条目当下是否可读」——keychain 锁定时 get 返回
+/// None 但条目仍在，跳过删除会静默双写。
+pub fn keyfile_fallback_delete(account: &str) -> Result<(), String> {
+    keychain_delete_credential(account).map(|_| ())
+}
+
+/// 回退第三段（持 store 锁）：删除成功后刷新缓存。
+pub fn keyfile_fallback_finish(conn: &Connection, account: &str, password: &str) -> Result<bool, String> {
+    let _ = conn; // 与 commit 形态保持一致：缓存写回前已确认 enc: 落库
     cache_put(account, GetResult::Keyfile(password.to_string()));
     Ok(true)
 }
 
-/// keychain 可用时的 store 主链：写 keychain；写失败走「删旧条目 → keyfile」回退（A1 / 复查 R1）。
-///
-/// 风险的本质：重启后两段式读取（keychain 优先）读回旧密码 P1、`enc:` 的新密码
-/// P2 永不生效，且 `degraded()` 因返回 Keychain 不提示——改密静默失效死循环。
-/// 决策依据是**删除结果**而非「旧条目当下是否可读」：
-/// - 无条目（`keychain_delete_credential` 把 NoEntry 归一为 `Ok(false)`）→ 无复活
-///   路径，回退 keyfile 安全——e2e 隔离 HOME（无默认钥匙串）正是这种形态，必须放行；
-/// - 条目存在且删除成功（`Ok(true)`）→ 旧密码已清除，回退安全；
-/// - 条目存在但删不掉（`Err`，如钥匙串锁定 / ACL 拒删）→ 返回 `Err` 且**不写 enc:**，
-///   绝不制造「看似保存成功、重启后失效」的坏态。
-///
-/// 不可用 `keychain_get_password(account).is_some()` 判断是否有复活路径：钥匙串
-/// 锁定时条目仍在但 get 返回 None，跳过删除会静默双写，与原始 bug 同态（复查 R1）。
-fn store_keychain(
-    conn: &Connection,
-    key_file: &Path,
-    account: &str,
-    password: &str,
-) -> Result<bool, String> {
-    match keychain_set_password(account, password) {
-        Ok(()) => finish_keychain_store(conn, account, password),
-        Err(_) => {
-            // R14：先写 enc: 再删旧 keychain 条目。旧实现顺序相反——删成功
-            // （或 NoEntry）后 keyfile 写失败（回退密钥损坏/库只读）时，旧
-            // 密码已删、新密码未落，账号彻底无凭据且界面无降级提示。
-            // 新顺序任何一步失败都至少有一份可用密码：
-            // - 写 enc: 失败 → keychain 旧条目原样保留；
-            // - 写成功但删除失败 → 回滚 enc: 到写前值，保留 keychain 旧条目。
-            // 仍不能用 `get().is_some()` 判复活路径：条目在但读不到时照样要删
-            // （复查 R1），删不掉才上抛。
-            let enc_key = format!("enc:{account}");
-            let prev = db::settings::get(conn, &enc_key).map_err(|e| e.to_string())?;
-            if let Err(e) = keyfile_store(conn, key_file, account, password) {
-                return Err(format!("回退密钥保存失败，钥匙串旧密码保持不变（{e}）"));
-            }
-            if let Err(e) = keychain_delete_credential(account) {
-                rollback_keyfile_ciphertext(conn, account, prev);
-                return Err(format!(
-                    "钥匙串中仍存有旧密码且无法清除，本次修改未保存（{e}）。请解锁钥匙串或授权后重试"
-                ));
-            }
-            cache_put(account, GetResult::Keyfile(password.to_string()));
-            Ok(true)
-        }
-    }
+/// 删除旧 keychain 失败时回滚本次写入的 enc:：Some → 恢复原密文，None → 删行。
+/// 回滚本身失败只留痕——此时旧 keychain 条目仍在，凭据没有丢。
+pub fn keyfile_fallback_rollback(conn: &Connection, account: &str, prev: Option<String>) {
+    rollback_keyfile_ciphertext(conn, account, prev);
 }
 
 /// 回滚 `keyfile_store` 写入的 `enc:{account}` 行：`prev` 是写前值。

@@ -159,6 +159,11 @@ impl Resp {
         }
     }
 
+    /// 500：协议回调的 panic 兜底（R24 P1）。不让 panic 跨 FFI abort 进程。
+    pub fn ffi_panic() -> Self {
+        Self::text(500, "服务器内部错误：请求处理异常，请重试")
+    }
+
     /// 413：请求体超过 `MAX_REQUEST_BODY`（协议层拒绝，不解析不落库）
     pub fn payload_too_large() -> Self {
         Self::text(
@@ -301,6 +306,9 @@ struct MainCtx {
     items: Vec<EmailSummary>,
     /// 列表/检索查询失败的原因（非空时模板渲染错误条 + 重试，不再伪装成空列表）
     list_error: String,
+    /// R24 D6/D7/D3：启动期异常提示（配置损坏自愈/目录回退/DB 完整性），
+    /// 列表顶栏以横幅显示——用户进应用必见，可按提示备份/检查磁盘
+    startup_notice: String,
 }
 
 /// 邮件详情页
@@ -524,6 +532,10 @@ pub fn route<A: Assets>(state: &AppState, assets: &A, req: &Req, tester: &dyn Co
     if req.body.len() > MAX_REQUEST_BODY {
         return Resp::payload_too_large();
     }
+    // R24 D4：先登记写请求，再判冻结。若先判后登记，后台迁移可能在判定
+    // 放行后、登记前看到计数为 0 并完成快照，本次写入落在旧库、重启后消失。
+    // 迁移触发端点自身不计数，否则后台迁移会等自己所在请求退场而必然超时。
+    let _side_effect = state.enter_side_effect(side_effect_tracked(req));
     // 迁移冻结（审计 H2/R2）：数据目录已迁走、等待重启期间，任何带副作用的请求
     // 都必须明确失败——静默写进旧库，等于用户刚做的修改在重启后凭空消失
     if state.migration_pending() && has_side_effect(req) {
@@ -598,6 +610,13 @@ fn has_side_effect(req: &Req) -> bool {
         "HEAD" | "OPTIONS" => false,
         _ => true,
     }
+}
+
+/// R24 D4：是否计入迁移前的「写请求在途」计数。
+/// 触发迁移的 POST 只置标志/启后台线程，不写数据目录；若计入，后台迁移
+/// 会等自己发源的请求退场而超时。其余副作用请求一律计入。
+pub(super) fn side_effect_tracked(req: &Req) -> bool {
+    has_side_effect(req) && !(req.method == "POST" && req.path == "/settings/storage/move")
 }
 
 /// 迁移冻结期的统一拒绝响应：409 + 纯文本提示。
@@ -1121,6 +1140,7 @@ fn list_ctx(state: &AppState, req: &Req) -> MainCtx {
         format!("/?{}", kept.join("&"))
     };
     MainCtx {
+        startup_notice: state.startup_notice().unwrap_or_default(),
         frame: frame_ctx(state, &folder),
         folder: folder.clone(),
         folder_label: folder_label(&folder).into(),
@@ -2712,6 +2732,43 @@ fn compose_autosave(state: &AppState, req: &Req) -> Resp {
     if trivial {
         return Resp::json("{\"ok\":true,\"draft_id\":0}".into());
     }
+    // R24 D1：撤销窗口内另一标签页继续编辑会覆盖正文，9s 后按新正文投递。
+    // 判别关键：**编辑是否发生在点发送之后**。发送时刻 = scheduled_at - 9；
+    // 表单携带 form_edit_at（用户最后一次编辑的 epoch 毫秒，前端记录）。
+    // - form_edit_at > 发送时刻 → 发送后的编辑，拒绝（保护投递正文）；
+    // - form_edit_at <= 发送时刻 → 发送前发起的在途请求（R15）或主动清空定时
+    //   （p52），放行。无该字段（旧客户端/单测）一律放行，避免误伤。
+    // 这也解决了「DB 层单看 scheduled_at 无法区分发送前晚到与发送后编辑」的
+    // 死结（PROJECT_INVARIANTS_FULL「待实施架构项」首条）。
+    let draft_id = form_i64(&form, "draft_id");
+    let edit_at = form_i64(&form, "form_edit_at").unwrap_or(0);
+    if edit_at > 0
+        && let Some(id) = draft_id
+        && let Ok(Some(scheduled_at)) = state.with_conn(|conn| {
+            conn.query_row(
+                "SELECT scheduled_at FROM emails WHERE id = ?1 AND folder = 'draft'
+                 AND status = 'draft' AND scheduled_at > 0",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+        })
+        // 独立复审 P1：只对「发送后进入撤销窗口」的草稿生效。用户自己设的
+        // 远期定时邮件随时间滑入 9s 窗口时，scheduled_at-9 同样会落到当前
+        // 时刻附近，但它从未点过发送，不得拒绝正常编辑（R12）。
+        && scheduled_at.saturating_sub(mail::now_epoch()) <= UNDO_SEND_SECS
+    {
+        let send_at_ms = (scheduled_at - UNDO_SEND_SECS).saturating_mul(1000);
+        if send_at_ms > 0 && edit_epoch_ms(edit_at) > send_at_ms {
+            return Resp::json(
+                serde_json::json!({
+                    "ok": false,
+                    "error": "邮件正在发送队列（9 秒内可撤销），暂不可编辑正文。如需修改请先撤销发送。"
+                })
+                .to_string(),
+            );
+        }
+    }
     // P2-1：autosave 必须保留库中已有的 scheduled_at——在途 autosave 携带旧表单
     // （scheduled_at 空 → 0）晚于点发送到达时，不覆写 send 设下的撤销窗口时刻
     match save_compose_form(state, req, true) {
@@ -2993,12 +3050,14 @@ fn compose_send(state: &AppState, req: &Req) -> Resp {
             // 列表页据此启动倒计时 toast（先给撤销按钮，再轮询至终态）。
             // 第十轮 P1-2：设置撤销窗口失败必须回显——旧实现吞成 Ok(false) 后
             // 仍跳列表（无 just_sent），邮件永久停在 draft，用户却以为已发送。
-            match mail::schedule_send_in(state, id, UNDO_SEND_SECS) {
-                Ok(true) => just_sent = Some(id),
+            match mail::schedule_send_in_with_at(state, id, UNDO_SEND_SECS) {
+                Ok(Some(scheduled_at)) => {
+                    just_sent = Some((id, scheduled_at));
+                }
                 // R20 P2：CAS miss 表示另一路已把草稿入队/发出。旧实现只 eprintln，
                 // 界面照常跳列表且无 just_sent——用户既看不到撤销入口，也不知道
                 // 邮件其实已在发送流程中。回详情页给固定文案，与 undo_send 同口径。
-                Ok(false) => return send_cas_miss_redirect(id),
+                Ok(None) => return send_cas_miss_redirect(id),
                 Err(err) => {
                     eprintln!("[compose] 撤销窗口写入失败：{err}");
                     return compose_retry_redirect(
@@ -3017,11 +3076,13 @@ fn compose_send(state: &AppState, req: &Req) -> Resp {
             } else {
                 format!("/?{ctx_qs}")
             };
-            if let Some(id) = just_sent {
+            if let Some((id, scheduled_at)) = just_sent {
+                // R24 D8：带服务端 scheduled_at（epoch 秒）；前端据此从服务端
+                // 起算倒计时，慢渲染时不会在按钮仍有效时提前显示"已失效"。
                 if target.contains('?') {
-                    target.push_str(&format!("&just_sent={id}"));
+                    target.push_str(&format!("&just_sent={id}&scheduled_at={scheduled_at}"));
                 } else {
-                    target.push_str(&format!("?just_sent={id}"));
+                    target.push_str(&format!("?just_sent={id}&scheduled_at={scheduled_at}"));
                 }
             }
             Resp::hx_redirect(&target)
@@ -3478,6 +3539,16 @@ fn form_i64(form: &HashMap<String, String>, name: &str) -> Option<i64> {
     form.get(name)
         .and_then(|v| v.parse::<i64>().ok())
         .filter(|v| *v > 0)
+}
+
+/// `form_edit_at` 统一换成毫秒：前端写 `Date.now()`；旧客户端/单测传秒时
+/// 也接受，避免 D1 判别退化成「整秒粒度」而误放行发送后 0.9s 的编辑。
+fn edit_epoch_ms(v: i64) -> i64 {
+    if v >= 1_000_000_000_000 {
+        v
+    } else {
+        v.saturating_mul(1000)
+    }
 }
 
 /// 表单 JSON 数组字段 → i64 列表（空/缺省 → 空）

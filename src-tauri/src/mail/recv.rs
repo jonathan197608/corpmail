@@ -1122,6 +1122,78 @@ fn raw_header_block(raw: &[u8]) -> String {
 }
 
 /// MIME 解析为 IncomingMail（mailparse：主题/地址自动解码 RFC2047，spike 已验证）
+/// R24 D5：把 HTML 正文里的 `cid:<Content-ID>` 引用替换为内嵌 `data:image/*;base64`。
+/// 仅处理 `multipart/related` 风格带 Content-ID 的 part，且只替换 img src 中的
+/// cid: URL（正文其它位置的字符串不动）；data URL 经 `sanitize_html` 白名单放行。
+/// 无匹配/无 Content-ID 时原样返回，零开销。
+fn inline_cid_images(html: &str, mail: &mailparse::ParsedMail) -> String {
+    if !html.contains("cid:") {
+        return html.to_string();
+    }
+    let mut ids: Vec<(String, String)> = Vec::new(); // (content-id 去尖括号, data URL)
+    collect_cid_parts(mail, &mut ids);
+    if ids.is_empty() {
+        return html.to_string();
+    }
+    let mut out = html.to_string();
+    for (cid, data_url) in ids {
+        for quoted in ['"', '\''] {
+            let needle = format!("src={quoted}cid:{cid}{quoted}");
+            let replacement = format!("src={quoted}{data_url}{quoted}");
+            out = out.replace(&needle, &replacement);
+        }
+    }
+    out
+}
+
+/// 递归收集带 Content-ID 的 part（含 multipart 子节点；inline 图通常无 filename，
+/// 不在 `collect_attachments` 的附件里）。
+fn collect_cid_parts(mail: &mailparse::ParsedMail, out: &mut Vec<(String, String)>) {
+    use mailparse::MailHeaderMap;
+    if mail.subparts.is_empty() {
+        let cid = mail
+            .get_headers()
+            .get_first_value("Content-ID")
+            .map(|v| v.trim().trim_start_matches('<').trim_end_matches('>').to_string());
+        if let Some(cid) = cid {
+            // 传输编码损坏时 get_body_raw 会失败；与正文/附件同口径用未解
+            // 传输编码的原始字节兜底，禁止 unwrap_or_default 把图静默变空。
+            let bytes = match mail.get_body_raw() {
+                Ok(b) => b,
+                Err(_) => {
+                    eprintln!("[recv] cid 内嵌图传输编码解码失败，保留原始字节");
+                    match mail.get_body_encoded() {
+                        mailparse::body::Body::Base64(b)
+                        | mailparse::body::Body::QuotedPrintable(b) => b.get_raw().to_vec(),
+                        mailparse::body::Body::SevenBit(b)
+                        | mailparse::body::Body::EightBit(b) => b.get_raw().to_vec(),
+                        mailparse::body::Body::Binary(b) => b.get_raw().to_vec(),
+                    }
+                }
+            };
+            if !bytes.is_empty() {
+                let mime = mail.ctype.mimetype.to_ascii_lowercase();
+                let ctype = if mime.contains("png") {
+                    "image/png"
+                } else if mime.contains("gif") {
+                    "image/gif"
+                } else if mime.contains("webp") {
+                    "image/webp"
+                } else {
+                    "image/jpeg"
+                };
+                use base64::Engine;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                out.push((cid, format!("data:{ctype};base64,{b64}")));
+            }
+        }
+        return;
+    }
+    for sub in &mail.subparts {
+        collect_cid_parts(sub, out);
+    }
+}
+
 fn parse_incoming(
     uidvalidity: u32,
     uid: u32,
@@ -1132,7 +1204,10 @@ fn parse_incoming(
     let mail = mailparse::parse_mail(raw).ok()?;
     let fields = header_fields(&mail);
     let (body_text, html_raw) = extract_body(&mail);
+    // R24 D5：先内联 cid: 图（data URL），再净化——sanitize_html 已放行
+    // img src 的 data:image/*，内联后的图能在详情页直接显示。
     let body_html = html_raw
+        .map(|h| inline_cid_images(&h, &mail))
         .map(|h| sanitize_html(&h))
         .filter(|h| !h.trim().is_empty());
     let attachments = collect_attachments(&mail);

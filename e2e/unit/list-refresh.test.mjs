@@ -20,6 +20,7 @@ const END = '// --- C15 list refresh core END ---';
 
 function harness({ search = '?folder=inbox&q=old', typed = '新词', ajax } = {}) {
     const calls = { urls: [], events: [], toasts: [] };
+    const listeners = {};
     const els = {
         'list-area': {},
         'ba-q': { value: 'old' },
@@ -33,15 +34,20 @@ function harness({ search = '?folder=inbox&q=old', typed = '新词', ajax } = {}
             getElementById: (id) => els[id] || null,
             querySelector: (sel) =>
                 sel === 'form.search input[name="q"]' ? { value: typed } : null,
-            body: { dispatchEvent: (e) => calls.events.push(e.type) },
+            body: {
+                dispatchEvent: (e) => calls.events.push(e.type),
+                addEventListener: (type, fn) => {
+                    (listeners[type] ||= []).push(fn);
+                },
+            },
         },
         CustomEvent: class {
             constructor(type) { this.type = type; }
         },
         htmx: {
-            ajax: (method, url) => {
-                calls.urls.push({ method, url });
-                return ajax ? ajax() : Promise.resolve();
+            ajax: (method, url, context) => {
+                calls.urls.push({ method, url, context });
+                return ajax ? ajax(calls.urls.length) : Promise.resolve();
             },
         },
         mbxToast: (text, cls, stayMs) => calls.toasts.push({ text, cls, stayMs }),
@@ -50,7 +56,7 @@ function harness({ search = '?folder=inbox&q=old', typed = '新词', ajax } = {}
     const end = APP_JS.indexOf(END);
     assert.ok(start >= 0 && end > start, 'app.js 必须带 C15 core 锚点');
     vm.runInContext(APP_JS.slice(start, end), ctx);
-    return { ctx, calls, els };
+    return { ctx, calls, els, listeners };
 }
 
 test('刷新 URL 带未提交搜索词，清空时删掉过期 q，其余参数保留', () => {
@@ -221,4 +227,54 @@ test('R17 批量操作 reject 时 catch 回调内确实 toast（行为验证）'
         toasts.some(([msg, kind]) => String(msg).includes('失败') && kind === 'err'),
         `传输层 reject 必须 toast 失败文案：${JSON.stringify(toasts)}`
     );
+});
+
+test('R24：过期刷新的响应不得更新 total 或派发勾选重建事件', async () => {
+    // 两次刷新并发：第一次慢、第二次快。第二次先到并更新 DOM；第一次后到时
+    // 代次已变，必须作废——否则列表显示第二次的筛选，total/勾选却按第一次重建。
+    const resolvers = [];
+    const h = harness({
+        ajax: () => new Promise((res) => resolvers.push(res)),
+    });
+    h.ctx.mbxRefreshList(); // #1
+    h.ctx.mbxRefreshList(); // #2
+    assert.equal(resolvers.length, 2, '两次刷新都发出请求');
+    // #2（新）先返回：更新 DOM
+    h.els['mail-list'].dataset.total = '9';
+    resolvers[1]();
+    await Promise.resolve();
+    assert.equal(h.els['ba-total'].value, '9', '新响应须更新 total');
+    let rebuilds = h.calls.events.filter((e) => e === 'mbx:listRowsRefreshed').length;
+    assert.equal(rebuilds, 1, '新响应须派发一次勾选重建');
+    // #1（旧）后返回：不得再改 DOM/派发事件
+    h.els['mail-list'].dataset.total = '3';
+    resolvers[0]();
+    await Promise.resolve();
+    assert.equal(h.els['ba-total'].value, '9', '过期响应不得覆盖 total');
+    rebuilds = h.calls.events.filter((e) => e === 'mbx:listRowsRefreshed').length;
+    assert.equal(rebuilds, 1, '过期响应不得再派发勾选重建');
+});
+
+test('R24 独立复审：过期响应在 htmx beforeSwap 阶段就被禁止换入', () => {
+    // 仅在 .then() 里判代次太晚：htmx 先 swap DOM，再 resolve Promise。
+    // 必须在 beforeSwap 把 shouldSwap 置 false，连同 OOB 计数一起丢弃。
+    const h = harness();
+    h.ctx.mbxRefreshList(); // seq 1
+    h.ctx.mbxRefreshList(); // seq 2
+    assert.equal(h.calls.urls[0].context.headers['X-CorpMail-Refresh-Seq'], '1');
+    assert.equal(h.calls.urls[1].context.headers['X-CorpMail-Refresh-Seq'], '2');
+    const hooks = h.listeners['htmx:beforeSwap'];
+    assert.ok(hooks && hooks.length === 1, '只绑一次 beforeSwap 守卫');
+    const stale = {
+        shouldSwap: true,
+        requestConfig: { headers: { 'X-CorpMail-Refresh-Seq': '1' } },
+    };
+    hooks[0]({ detail: stale });
+    assert.equal(stale.shouldSwap, false, '代次不符必须阻止 swap');
+    const fresh = {
+        shouldSwap: true,
+        requestConfig: { headers: { 'x-corpmail-refresh-seq': '2' } },
+    };
+    hooks[0]({ detail: fresh });
+    assert.equal(fresh.shouldSwap, true, '最新响应必须放行');
 });

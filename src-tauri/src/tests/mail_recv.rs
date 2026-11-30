@@ -1352,3 +1352,67 @@ fn r132_broken_transfer_encoding_keeps_body_and_attachment() {
     assert_eq!(mail.attachments.len(), 1, "损坏 base64 附件不得静默丢弃");
     assert_eq!(mail.attachments[0].filename, "bad.bin");
 }
+
+#[test]
+fn r24_inline_cid_images_replaces_img_src_with_data_url() {
+    // R24 D5：multipart/related 里带 Content-ID 的 inline 图须在净化前替换为
+    // data:image/*;base64，详情页才能显示；无 cid 的正文零改动。
+    let raw = concat!(
+        "From: a@x.cn\r\nTo: b@y.cn\r\nSubject: cid\r\n",
+        "Content-Type: multipart/related; boundary=\"B\"\r\n\r\n",
+        "--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "<img src=\"cid:logo@x\">\r\n",
+        "--B\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "iVBORw0KGgo=\r\n",
+        "--B--\r\n"
+    );
+    let mail = mailparse::parse_mail(raw.as_bytes()).unwrap();
+    let html = r#"<img src="cid:logo@x">"#;
+    let inlined = inline_cid_images(html, &mail);
+    assert!(
+        inlined.contains("data:image/png;base64,"),
+        "cid 图须内联为 data URL：{inlined}"
+    );
+    assert!(!inlined.contains("cid:logo@x"), "cid 引用须被替换：{inlined}");
+    // 净化后 data URL 仍保留（sanitize_html 的 img src 白名单）
+    let clean = sanitize_html(&inlined);
+    assert!(
+        clean.contains("data:image/png;base64,"),
+        "净化后 data:image 须保留：{clean}"
+    );
+    // 无 cid 的正文原样返回
+    let plain = r#"<img src="https://x.cn/a.png">"#;
+    assert_eq!(inline_cid_images(plain, &mail), plain, "无 cid 引用不得改动");
+    // 集成护栏：parse_incoming 必须在净化前调用 helper。只测 helper 本身，
+    // 删掉调用点仍全绿（变异验证已证明），故补端到端解析断言。
+    let parsed = parse_incoming(1, 2, false, Some(1), raw.as_bytes()).unwrap();
+    let parsed_html = parsed.body_html.unwrap_or_default();
+    assert!(
+        parsed_html.contains("data:image/png;base64,"),
+        "收件解析后的 HTML 必须含内联 data URL：{parsed_html}"
+    );
+    assert!(!parsed_html.contains("cid:logo@x"), "解析后不得残留 cid 引用");
+}
+
+#[test]
+fn r24_cid_inline_keeps_raw_bytes_when_transfer_encoding_broken() {
+    // 独立复审 P2：传输编码损坏时 unwrap_or_default() 会把内嵌图静默丢弃。
+    // 与正文同口径保留未解码原始字节，至少让 <img> 有内容可显示。
+    let raw = concat!(
+        "From: a@x.cn\r\nTo: b@y.cn\r\nSubject: cid-broken\r\n",
+        "Content-Type: multipart/related; boundary=\"B\"\r\n\r\n",
+        "--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "<img src=\"cid:bad@x\">\r\n",
+        "--B\r\nContent-Type: image/png\r\nContent-ID: <bad@x>\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "@@@@not-base64@@@@\r\n",
+        "--B--\r\n"
+    );
+    let mail = mailparse::parse_mail(raw.as_bytes()).unwrap();
+    let out = inline_cid_images(r#"<img src="cid:bad@x">"#, &mail);
+    assert!(
+        out.contains("data:image/png;base64,") && !out.contains("cid:bad@x"),
+        "损坏传输编码也必须生成 data URL：{out}"
+    );
+}

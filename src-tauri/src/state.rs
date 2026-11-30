@@ -177,6 +177,21 @@ impl Drop for MigrationGuard {
     }
 }
 
+/// 有副作用的 HTTP 请求在途计数（R24 D4）。
+///
+/// 冻结入口判定与真正落盘之间隔着一个线程切换：刚放过判定的请求可能还在
+/// 写旧库，若此时快照落盘，该写入就永远丢失。`route` 在冻结判定之后、动态
+/// 分发之前登记，响应结束自动退场；迁移落盘前等计数归零，补上这段窗口。
+pub struct SideEffectGuard(Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>);
+
+impl Drop for SideEffectGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.0 {
+            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 /// 迁移冻结位的 RAII 复位（审计 A5）：构造即冻结，只有落盘成功后 `keep()`
 /// 才把冻结保留到重启；任何失败或 panic 展开都自动解冻，用户可原地重试。
 struct FreezeGuard<'a> {
@@ -341,11 +356,18 @@ pub struct AppState {
     pub(crate) detached_rounds: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// 当前轮的结算凭证（弱引用）：看门狗据此把判死的轮转 detached 并释放名额
     round_ticket: Mutex<std::sync::Weak<RoundTicket>>,
+    /// 改密串行锁（独立复审 P1）：覆盖 prepare→commit 全程，避免两次并发
+    /// 改密的旧密码快照后到、覆盖新密码与缓存。与 store 锁分离，keychain
+    /// 授权弹窗期间只占这把专用锁，不阻塞收件/发信/列表。
+    password_write: Mutex<()>,
     /// 数据目录已迁移、等待重启的冻结位（审计 H2/R2）。
     /// 迁移成功后**保持到进程退出**：此后所有写入都必须显式失败而不是静默落旧库
     /// （重启后 resolve_start_dir 读新指针直接打开新库，冻结位随进程消失）。
     /// Arc 是为了让收件线程/发送 worker 不持 AppState 也能读到
     migration_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// R24 D4：已通过冻结判定、仍在执行的有副作用 HTTP 请求数。
+    /// 迁移提交前必须等它归零，避免迟到写入落在旧库。
+    side_effect_inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// 侧栏计数的上次成功值（读库失败时兜底，不清零；审计 R63）
     counts_cache: Mutex<Option<HashMap<&'static str, i64>>>,
     /// 迁移执行器（setup 注入；未注入 = 测试，start_migration 走同步）
@@ -358,6 +380,21 @@ pub struct AppState {
     migration_committed: std::sync::atomic::AtomicBool,
     /// 存储页统计缓存（estimate + 旧目录备份；避免每次打开存储页反复全库扫描）
     stats_cache: Mutex<Option<StorageStatsCache>>,
+    /// 启动期需要用户知晓的异常（D6/D7/D3）：配置损坏自愈、自定义目录回退、
+    /// 数据库完整性失败。主页面以横幅显示，用户可据提示备份/检查磁盘。
+    startup_notice: Mutex<Option<String>>,
+}
+
+/// R24 独立复审 P1：冷启动 taint 标记。协议回调在 `setup()` 之前就可能注册，
+/// 此时尚无 AppState；若自定义目录打开失败触发锚点目录降级，降级期间落库的
+/// 邮件会进错库。setup 一进入就置位，AppState 冻结位据此初始化，窗口建好
+/// 后再由 `finish_bootstrap()` 统一解冻。
+static BOOTSTRAP_FREEZE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 冷启动入口调用：必须在 `resolve_start_dir` / `try_open_with_anchor` 之前。
+pub fn enter_bootstrap_freeze() {
+    BOOTSTRAP_FREEZE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// 迁移冻结期的统一提示（路由 409 / 收件 / 发送 worker 共用同一句中文）
@@ -373,6 +410,12 @@ pub const MIGRATION_RUNNING_MSG: &str = "数据迁移正在进行中，请稍候
 
 /// 迁移进行的收件拦截图示（与重启文案区分：此刻不该催重启，该说「暂不收取」）
 pub const MIGRATION_RUNNING_FETCH_MSG: &str = "数据迁移进行中，暂不收取邮件";
+
+/// R24 D4：等待在途写请求超时；不带着未落定的写入做快照
+pub const MIGRATION_HTTP_BUSY_MSG: &str = "有请求尚未完成，请稍候再迁移";
+
+/// R24 D4：落盘前二次确认冻结位已不在本轮手里，必须放弃而不是覆盖新库
+pub const MIGRATION_CANCELLED_MSG: &str = "迁移已取消，请重新发起";
 
 /// 迁移阶段（审计 R9）：两个原子位组合出的三态。
 ///
@@ -400,6 +443,10 @@ pub enum ResetFetchError {
 
 /// 迁移前等待在跑收件轮收尾的上限：超过即放弃本次迁移并提示稍后重试
 const MIGRATION_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// R24 D4：等待已进入路由、但尚未完成的有副作用请求退场的上限。
+/// 与收件轮共用 30s：超过即放弃迁移，绝不带着未落定的写入做快照。
+const MIGRATION_HTTP_WAIT: std::time::Duration = MIGRATION_FETCH_WAIT;
 
 /// 切库前等待旧发送 worker 退出的上限（R16）：慢速 SMTP 发送可能超过它，
 /// 超时留痕继续切换（旧 worker 此后写旧库文件，重启由补发扫描自愈）
@@ -576,6 +623,21 @@ impl AppState {
         if let Err(err) = crate::mail::backfill_thread_keys(&mut conn) {
             eprintln!("[thread] 会话归组键回填失败（忽略）：{err}");
         }
+        // D6：配置损坏自愈后从备份恢复了数据目录指针——提示用户原文已备份，
+        // 避免「配置 mysteriously 空了」的困惑；指针本身已带回 map 不会丢。
+        let (conf_map, recovered_from_broken) = crate::conf::load_with_status(anchor_dir)?;
+        // D6 横幅只认「本次确实自愈」：历史 broken-* 备份会长期保留，
+        // 用文件存在与否判断会让健康配置每次启动都误报损坏。
+        let recovered_dir_note = if recovered_from_broken {
+            conf_map.get(keys::DATA_DIR).map(|_| {
+                "配置文件损坏，原文已备份到应用数据目录；数据目录指针已从备份恢复，请检查其余设置。".to_string()
+            })
+        } else {
+            None
+        };
+        // 冷启动 setup 期间置位：此阶段所有 AppState（含降级重试打开的锚点库）
+        // 都先冻结写入，避免协议回调把邮件写进即将被丢弃的库。
+        let boot_freeze = BOOTSTRAP_FREEZE.load(std::sync::atomic::Ordering::SeqCst);
         let state = Self {
             store: Mutex::new(Store {
                 db: conn,
@@ -583,7 +645,7 @@ impl AppState {
             }),
             name_probe: Mutex::new(NameProbe { last_miss: None }),
             anchor_dir: anchor_dir.to_path_buf(),
-            config: std::sync::Arc::new(Mutex::new(crate::conf::load(anchor_dir)?)),
+            config: std::sync::Arc::new(Mutex::new(conf_map)),
             send_tx: Mutex::new(None),
             send_worker_exited: Mutex::new(None),
             seen_tx: Mutex::new(None),
@@ -606,12 +668,25 @@ impl AppState {
             active_rounds: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             detached_rounds: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             round_ticket: Mutex::new(std::sync::Weak::<RoundTicket>::new()),
-            migration_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            password_write: Mutex::new(()),
+            migration_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(boot_freeze)),
+            side_effect_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             counts_cache: Mutex::new(None),
             migration_executor: Mutex::new(None),
-            migration_in_progress: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            migration_in_progress: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(boot_freeze)),
             migration_committed: std::sync::atomic::AtomicBool::new(false),
             stats_cache: Mutex::new(None),
+            // D3/D6：DB 完整性失败 或 配置损坏自愈 → 主页面横幅提示
+            startup_notice: Mutex::new({
+                let mut notes: Vec<String> = Vec::new();
+                if crate::db::check_failed_marker(&data_dir.join("corpmail.db")).exists() {
+                    notes.push("数据库完整性检查未通过，部分数据可能无法读取。请先备份 corpmail.db 并检查磁盘。".to_string());
+                }
+                if let Some(note) = recovered_dir_note {
+                    notes.push(note);
+                }
+                (!notes.is_empty()).then(|| notes.join("\n"))
+            }),
         };
         // 迁移后首次重启：旧目录遗留空库自动清理（见方法注释；有邮件则保留手动删）
         state.try_auto_clean_empty_old_backup();
@@ -697,12 +772,29 @@ impl AppState {
         self.record_migration_target(&dest_path);
         cb(&MigrationProgress {
             phase: "attach",
-            detail: "等待当前收取结束…".into(),
+            detail: "等待当前写入与收取结束…".into(),
             files_done: 0,
             files_total: None,
         });
+        // R24 D4：入口冻结只挡「之后」的写请求；已经通过判定的请求可能还在
+        // with_conn 里写旧库。等它们全部退场，再做 VACUUM INTO 快照。
+        if !self.wait_side_effect_idle(MIGRATION_HTTP_WAIT) {
+            return Err(MIGRATION_HTTP_BUSY_MSG.into());
+        }
         if !self.wait_fetch_idle(MIGRATION_FETCH_WAIT) {
             return Err("正在收取邮件，请等本轮收件结束后再迁移".into());
+        }
+        // 提交前二次等 HTTP + 二次确认冻结位：等待期间若本轮已失败解冻、或
+        // 另一轮迁移已提交，立即放弃，绝不覆盖新库/把用户修改留在本轮快照里。
+        if !self.wait_side_effect_idle(MIGRATION_HTTP_WAIT) {
+            return Err(MIGRATION_HTTP_BUSY_MSG.into());
+        }
+        if !self.migration_pending()
+            || self
+                .migration_committed
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(MIGRATION_CANCELLED_MSG.into());
         }
         // 落盘失败由 FreezeGuard 自动解冻，调用方只需透传错误
         self.migrate_snapshot(&cur, &dest_path, Some(cb))?;
@@ -713,6 +805,36 @@ impl AppState {
              其备份可在 设置 → 存储管理 中手动删除（旧目录无邮件时重启后将自动清理）。新目录：{}",
             dest_path.display()
         ))
+    }
+
+    /// 冷启动完成（主窗口已建好、所有后台线程就绪）后解除临时冻结。
+    /// 清静态位是为了让后续 `AppState::open` 不再继承启动期 taint。
+    pub fn finish_bootstrap(&self) {
+        self.migration_committed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.migration_pending
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.migration_in_progress
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        BOOTSTRAP_FREEZE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 登记一个已通过冻结判定的写请求；`tracked=false` 用于迁移触发请求本身
+    /// （它只会置标志/启后台线程，不写数据目录；若计数它，迁移会等自己退场而超时）。
+    pub fn enter_side_effect(&self, tracked: bool) -> SideEffectGuard {
+        if tracked {
+            self.side_effect_inflight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            SideEffectGuard(Some(std::sync::Arc::clone(&self.side_effect_inflight)))
+        } else {
+            SideEffectGuard(None)
+        }
+    }
+
+    /// 当前在途写请求数（测试可观测；生产等待走 `wait_side_effect_idle`）
+    pub fn side_effect_inflight(&self) -> usize {
+        self.side_effect_inflight
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// 迁移冻结期判定（路由/send worker/fetch 共用）。
@@ -822,10 +944,17 @@ impl AppState {
             exec(dest)
         })();
         if let Err(e) = started {
-            // 启动失败：两个标志都复位，用户可原地重试（成功的复位由后台线程 guard 负责）
-            self.migration_pending
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            // 启动失败：通常立即复位，用户可原地重试。
+            // 独立复审 P2：若已有写请求在途（入口冻结放行后才登记），先保持冻结
+            // 到它们退场再复位，避免解冻后新旧写入交错；最多等一次 HTTP 上限。
             self.migration_committed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let deferred = self.side_effect_inflight() > 0;
+            if deferred {
+                self.release_failed_start_when_idle();
+                return Err(format!("{e}（有请求尚未完成，冻结稍后自动解除）"));
+            }
+            self.migration_pending
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             self.mark_migration_finished();
             return Err(e);
@@ -846,6 +975,41 @@ impl AppState {
                 return false;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// 迁移启动失败且有写请求在途：等它们退场后再清冻结/进行中标志。
+    /// 不占调用线程（协议回调须秒回），超时也强制复位避免永久只读。
+    fn release_failed_start_when_idle(&self) {
+        let pending = std::sync::Arc::clone(&self.migration_pending);
+        let running = std::sync::Arc::clone(&self.migration_in_progress);
+        let inflight = std::sync::Arc::clone(&self.side_effect_inflight);
+        let _ = std::thread::Builder::new()
+            .name("corpmail-migration-abort".into())
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + MIGRATION_HTTP_WAIT;
+                while inflight.load(std::sync::atomic::Ordering::SeqCst) > 0
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                running.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+    }
+
+    /// R24 D4：等待已进入路由的写请求退场。冻结入口判定与快照落盘之间存在
+    /// 线程切换窗口，仅靠入口判定会漏掉「刚放行、还在写旧库」的请求。
+    fn wait_side_effect_idle(&self, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            if self.side_effect_inflight() == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
 
@@ -2399,12 +2563,39 @@ impl AppState {
         self.anchor_dir.join(crate::secrets::KEY_FILE)
     }
 
-    /// 存密码（secrets 封装；返回是否发生 keyfile 降级）
+    /// 存密码（secrets 封装；返回是否发生 keyfile 降级）。
+    ///
+    /// 三段式（R24 P1）：keychain 授权弹窗是慢操作，必须在取全局 store 锁之前
+    /// 完成，否则授权等待期间收件/发信/列表全被冻结。两段拆分：
+    /// - `store_prepare`（无锁）：写 keychain，产出后续 DB 动作的最小状态；
+    /// - 取锁后 `store_commit`：只做 DB 落库/回退与缓存更新。
     pub fn store_password(&self, account: &str, password: &str) -> Result<bool, String> {
+        // 串行化并发改密：prepare 的密码快照与 commit 的落库/缓存必须同属一次
+        // 改密，否则后到的旧快照会覆盖先完成的新密码。专用锁不占用 store。
+        let _write = self.password_write.lock().unwrap_or_else(|e| e.into_inner());
+        let phase = crate::secrets::store_prepare(account, password);
         let key_file = self.key_file();
+        if phase == crate::secrets::StorePhase::KeyfileFallback {
+            // 独立复审 P2：keychain 删除会弹授权框，绝不能在 store 锁内执行。
+            // R14 顺序仍保持：持锁写 enc: → 锁外删旧条目 → 失败持锁回滚。
+            let prev = self.with_conn(|conn| {
+                crate::secrets::keyfile_fallback_begin(conn, &key_file, account, password)
+            })?;
+            if let Err(e) = crate::secrets::keyfile_fallback_delete(account) {
+                self.with_conn(|conn| {
+                    crate::secrets::keyfile_fallback_rollback(conn, account, prev);
+                });
+                return Err(format!(
+                    "钥匙串中仍存有旧密码且无法清除，本次修改未保存（{e}）。请解锁钥匙串或授权后重试"
+                ));
+            }
+            return self.with_conn(|conn| {
+                crate::secrets::keyfile_fallback_finish(conn, account, password)
+            });
+        }
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let conn = &store.db;
-        crate::secrets::store(conn, &key_file, account, password)
+        crate::secrets::store_commit(conn, &key_file, account, password, phase)
     }
 
     /// 读密码（keychain 优先，keyfile 回退）。
@@ -2453,6 +2644,27 @@ impl AppState {
         let key_file = self.key_file();
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         crate::secrets::degraded_keyfile_only(&store.db, &key_file, account)
+    }
+
+    /// 启动期异常提示（D6/D7/D3）：主页面横幅显示，用户可按提示处理。
+    pub fn startup_notice(&self) -> Option<String> {
+        self.startup_notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 追加一条启动期提示（lib.rs 启动回退链调用；多条以换行拼接）。
+    pub fn push_startup_notice(&self, msg: impl Into<String>) {
+        let mut guard = self.startup_notice.lock().unwrap_or_else(|e| e.into_inner());
+        let msg = msg.into();
+        match guard.as_mut() {
+            Some(existing) => {
+                existing.push('\n');
+                existing.push_str(&msg);
+            }
+            None => *guard = Some(msg),
+        }
     }
 
     /// 待生效的数据目录（M5 迁移）：读 corpmail.toml 指针；

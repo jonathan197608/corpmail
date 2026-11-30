@@ -52,6 +52,13 @@ pub fn is_config_key(key: &str) -> bool {
 ///
 /// `broken-*` 备份只保留最近 3 份，避免反复启动把锚点目录塞满。
 pub fn load(anchor: &Path) -> Result<BTreeMap<String, String>, String> {
+    load_with_status(anchor).map(|(map, _)| map)
+}
+
+/// 与 `load` 同语义，额外返回「本次是否真的走了损坏备份自愈」。
+/// D6 横幅必须按本次结果判，不能用「磁盘上曾有 broken-* 备份」代替——
+/// 健康配置启动时历史备份仍在，否则会永久误报「配置损坏」。
+pub fn load_with_status(anchor: &Path) -> Result<(BTreeMap<String, String>, bool), String> {
     let path = anchor.join(CONFIG_FILE);
     // A8：按字节读 + 显式 UTF-8 校验。`read_to_string` 遇非法 UTF-8 返回
     // InvalidData，落进下方「IO 失败」的致命 Err——同一文件若是合法 UTF-8
@@ -62,7 +69,7 @@ pub fn load(anchor: &Path) -> Result<BTreeMap<String, String>, String> {
             Ok(t) => t,
             Err(_) => return broken_fallback(anchor, &path, "文件编码异常（非 UTF-8）"),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((BTreeMap::new(), false)),
         Err(e) => {
             return Err(format!(
                 "配置文件不可读（{}）：{e}。请检查文件权限或所在磁盘后重启",
@@ -71,7 +78,10 @@ pub fn load(anchor: &Path) -> Result<BTreeMap<String, String>, String> {
         }
     };
     match toml::from_str::<BTreeMap<String, String>>(&text) {
-        Ok(map) => Ok(map.into_iter().filter(|(k, _)| is_config_key(k)).collect()),
+        Ok(map) => Ok((
+            map.into_iter().filter(|(k, _)| is_config_key(k)).collect(),
+            false,
+        )),
         Err(err) => broken_fallback(anchor, &path, &err.to_string()),
     }
 }
@@ -84,7 +94,7 @@ fn broken_fallback(
     anchor: &Path,
     path: &Path,
     reason: &str,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<(BTreeMap<String, String>, bool), String> {
     // R17 P2：秒级 stamp 在同一秒内二次损坏时会覆盖上一份备份（Unix rename /
     // Windows MoveFileExW 均静默 REPLACE_EXISTING），可能抹掉唯一含有效
     // data_dir 指针的副本。加纳秒 + pid，且目标已存在时递增序号。
@@ -94,7 +104,7 @@ fn broken_fallback(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_secs(), d.subsec_nanos()))
         .unwrap_or((0, 0));
-    broken_fallback_at(anchor, path, reason, stamp, 1001)
+    broken_fallback_at(anchor, path, reason, stamp, 1001).map(|map| (map, true))
 }
 
 /// 与 `broken_fallback` 同逻辑，但时间戳与候选数由调用方给定。
@@ -145,7 +155,44 @@ fn broken_fallback_at(
         ));
     }
     prune_broken_backups(anchor, 3);
-    Ok(BTreeMap::new())
+    // R24 D6：配置损坏自愈不得丢数据目录指针。从备份原文里尽量恢复
+    // `data_dir_override`——只要目录仍存在就带回内存镜像，向导保存时写回，
+    // 否则「按未配置启动 + 向导保存」会把唯一指针永久覆盖（conf.rs:50 原注释）。
+    let mut recovered = BTreeMap::new();
+    if let Ok(text) = std::fs::read_to_string(&backup) {
+        // 整个 TOML 可能语法坏，但 data_dir 那一行通常完好——逐行提取带引号值，
+        // 不依赖全文件解析成功（否则恰好最能救场的场景救不回来）。
+        let key = crate::state::keys::DATA_DIR;
+        for line in text.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix(key).and_then(|s| s.trim_start().strip_prefix('='))
+            else {
+                continue;
+            };
+            let val = rest.trim().trim_matches('"').trim();
+            let p = Path::new(val);
+            if !val.is_empty() && p.is_dir() {
+                recovered.insert(key.to_string(), val.to_string());
+                break;
+            }
+        }
+    }
+    Ok(recovered)
+}
+
+/// 锚点目录是否存在损坏配置备份（D6：提示用户原文已留证可人工恢复）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn has_broken_backup(anchor: &Path) -> bool {
+    let prefix = format!("{CONFIG_FILE}.broken-");
+    std::fs::read_dir(anchor)
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// 只保留最近 `keep` 份 `corpmail.toml.broken-<ts>` 备份（文件名里的时间戳即排序键）。

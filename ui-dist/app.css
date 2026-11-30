@@ -780,6 +780,21 @@ body {
 }
 
 /* 列表/检索失败条：查询出错时显示原因与重试，替代「空列表」假象 */
+/* R24 D6/D7/D3：启动期异常横幅（配置损坏自愈/目录回退/DB 完整性失败）。
+   多条提示以 \n 拼接，用 pre-line 保留换行；不阻断操作，仅提示用户处理。 */
+.startup-notice {
+    margin: 10px 0 0;
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px solid #e8cd8a;
+    background: #fff9e9;
+    color: #7a5310;
+    font-size: 12.5px;
+    line-height: 1.6;
+    white-space: pre-line;
+    word-break: break-word;
+}
+
 .list-error {
     display: flex;
     align-items: center;
@@ -1764,13 +1779,30 @@ form.setup-card .setup-actions {
     color: var(--ink-soft);
 }
 
-/* kv 值区（M5）：目录路径单行省略 + 悬停 title 展示全文 */
+/* kv 值区（M5）：一般值单行省略 + 悬停 title 展示全文 */
 .kv-val {
     display: flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
     justify-content: flex-end;
+}
+
+/* 数据目录路径：长路径（外置盘/中文目录）不得只剩一小截。
+   让值区占满剩余宽度并允许折行；按钮固定不压缩。 */
+.kv.dir-row {
+    align-items: flex-start;
+}
+
+.kv.dir-row .k {
+    flex: 0 0 148px;
+    padding-top: 2px;
+}
+
+.kv.dir-row .kv-val {
+    flex: 1 1 auto;
+    justify-content: flex-start;
+    align-items: flex-start;
 }
 
 .dir-path {
@@ -1780,6 +1812,24 @@ form.setup-card .setup-actions {
     text-overflow: ellipsis;
     white-space: nowrap;
     vertical-align: middle;
+}
+
+.kv.dir-row .dir-path {
+    flex: 1 1 auto;
+    max-width: none;
+    min-width: 0;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-all;
+    line-height: 1.5;
+}
+
+.kv.dir-row .dir-badge,
+.kv.dir-row .btn {
+    flex: none;
+    white-space: nowrap;
 }
 
 .backup-size {

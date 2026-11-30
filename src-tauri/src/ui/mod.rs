@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use tauri::http::{Response, StatusCode, header};
 
 pub use assets::{Assets, EmbeddedAssets};
-pub use router::{MAX_REQUEST_BODY, RealTester, Req, Resp, route};
+pub use router::{MAX_REQUEST_BODY, ConnTester, RealTester, Req, Resp, route};
 
 /// 后台迁移已启动的响应标记：前端据此保留阻塞模态等事件；未带此头的 200
 /// 响应一律是完整 pane（同步完成或启动校验失败），必须渲染后关模态（审计 A1）。

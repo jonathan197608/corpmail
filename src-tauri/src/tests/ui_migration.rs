@@ -739,3 +739,98 @@ fn p85_tray_failure_degrades_instead_of_aborting_startup() {
         "无托盘时的放行判定须在 prevent_close 之前"
     );
 }
+
+#[test]
+fn r24_ui_protocol_callback_catches_panic() {
+    // R24 P1：ui:// 协议回调在 FFI 边界，panic 跨 FFI 会 abort 整个进程。
+    // 运行时读源码（非 include_str!）：断言回调走 catch_unwind 包裹的 guarded
+    // 函数，且该函数返回 500 响应而非让 panic 逃逸。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    let start = src
+        .find("fn ui_route_guarded<")
+        .expect("必须有 FFI 兜底函数");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+    assert!(
+        body.contains("std::panic::catch_unwind("),
+        "FFI 回调必须 catch_unwind"
+    );
+    assert!(
+        body.contains("ui::Resp::ffi_panic()"),
+        "panic 必须转成 500 响应，不能让进程 abort"
+    );
+    // 回调注册点必须调 guarded 版本
+    assert!(
+        src.contains("ui_route_guarded(&state, &assets, &req, &ui::RealTester)"),
+        "协议回调必须走 guarded 包装"
+    );
+}
+
+#[test]
+fn r24_all_background_workers_wrap_panic() {
+    // R24 P1：四个长驻 worker（seen/fetch/clean/sched）任一 panic 不得静默停摆。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    for name in ["seen", "fetch", "clean", "sched"] {
+        let needle = format!("worker_round(\"{name}\", || {{");
+        assert!(src.contains(&needle), "worker {name} 必须包 panic 兜底：{needle}");
+        // 独立复审 P2：catch_unwind 必须在 loop 内按轮调用。包住整个循环
+        // 只会多打一条日志，panic 后线程依旧退出——等于没修。
+        let marker = match name {
+            "seen" => "fn spawn_seen_worker",
+            "fetch" => "fn spawn_fetch_scheduler",
+            "clean" => "fn spawn_clean_scheduler",
+            "sched" => "fn spawn_send_scheduler",
+            _ => unreachable!(),
+        };
+        let start = src.find(marker).expect("worker 函数存在");
+        let next = src[start..]
+            .find("\nfn ")
+            .map(|p| start + p)
+            .unwrap_or(src.len());
+        let body = &src[start..next];
+        let loop_at = body.find("loop {").expect("worker 必须有常驻循环");
+        let round_at = body
+            .find(&needle)
+            .expect("worker 必须有按轮 panic 兜底");
+        let continue_at = body
+            .find("Some(WorkerRound::Continue) => continue")
+            .expect("panic 后必须继续下一轮");
+        assert!(
+            loop_at < round_at && round_at < continue_at,
+            "worker {name} 必须在 loop 内按轮 catch_unwind 并继续：{body}"
+        );
+    }
+}
+
+#[test]
+fn r24_bootstrap_freeze_covers_cold_open_until_window_ready() {
+    // 独立复审 P1：协议回调注册早于 setup，冷启动打开/降级期间必须在入口置
+    // 冻结，主窗口建好后再解冻。运行时读 lib.rs，防止顺序被调换。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    let setup = src.find(".setup(|app| {").expect("setup 存在");
+    let enter = src[setup..]
+        .find("enter_bootstrap_freeze()")
+        .expect("setup 入口必须置启动冻结");
+    let resolve = src[setup..]
+        .find("AppState::resolve_start_dir")
+        .expect("存在启动目录解析");
+    let window = src[setup..]
+        .find("WebviewWindowBuilder::new(")
+        .expect("存在主窗口创建");
+    let finish = src[setup..]
+        .find("finish_bootstrap()")
+        .expect("主窗口建好后必须解冻");
+    assert!(
+        enter < resolve && resolve < window && window < finish,
+        "顺序必须是 置冻结 → 解析目录 → 建窗口 → 解冻"
+    );
+}

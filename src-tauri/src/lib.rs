@@ -39,6 +39,49 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// 单轮 worker 的返回码：`Stop` 表示应用退出/通道断开，`Continue` 表示下一轮。
+/// 由外层循环根据 `worker_round` 的 Option 决定退出还是继续，保证单轮 panic
+/// 只丢弃该轮，worker 不会永久停摆。
+enum WorkerRound {
+    Continue,
+    Stop,
+}
+
+/// 后台 worker 的单轮 panic 兜底（R24 P1）：第三方解析/网络库一旦 panic，
+/// 裸线程会直接死掉且无日志——seen/clean/定时调度从此永久停摆，用户只能重启。
+/// 这里把 panic 转成一条 stderr 留痕，外层循环继续下一轮。
+/// 返回值仅供需要看结果的调用点使用（四个 worker 都关心 Continue/Stop）。
+#[allow(dead_code)]
+fn worker_round<T>(name: &'static str, f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(payload) => {
+            eprintln!("[{name}] worker 本轮异常中止（{}），将在下一轮恢复", panic_text(payload.as_ref()));
+            None
+        }
+    }
+}
+
+/// FFI 协议回调的 panic 兜底（R24 P1）：`ui://` 回调在 wry/WebView2 的
+/// FFI 边界上，panic 跨 FFI 会 abort 整个进程（未保存的编辑全丢）。
+/// 用 `Resp::text(500, …)` 给前端一个能显示的失败，而不是让进程死掉。
+fn ui_route_guarded<A: ui::Assets>(
+    state: &state::AppState,
+    assets: &A,
+    req: &ui::Req,
+    tester: &dyn ui::ConnTester,
+) -> ui::Resp {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ui::route(state, assets, req, tester)
+    })) {
+        Ok(resp) => resp,
+        Err(payload) => {
+            eprintln!("[ui] 请求 {} {} 处理异常（{}）", req.method, req.path, panic_text(payload.as_ref()));
+            ui::Resp::ffi_panic()
+        }
+    }
+}
+
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 /// 主窗口入口 URL：自定义协议 `ui` 的根路径。
@@ -100,9 +143,13 @@ pub fn run() {
                     req.is_htmx_request
                 );
             }
-            ui::to_http_response(ui::route(&state, &assets, &req, &ui::RealTester))
+            ui::to_http_response(ui_route_guarded(&state, &assets, &req, &ui::RealTester))
         })
         .setup(|app| {
+            // R24 独立复审 P1：协议回调可能早于 setup 注册，自定义目录打开失败
+            // 并降级锚点库时，期间落库的邮件会进错库。先置启动冻结，窗口建好
+            // 后再统一解冻；降级重试打开的 AppState 同样继承冻结位。
+            state::enter_bootstrap_freeze();
             // 状态在窗口创建前装配：协议回调依赖 AppState（设计 §2）。
             // M5 自定义数据目录：先开锚点（系统默认目录）库读 data_dir_override
             // 指针，指针有效（目录存在）则定位用户目录，否则安全回退锚点目录
@@ -119,7 +166,15 @@ pub fn run() {
                         anchor.display()
                     );
                     match state::AppState::try_open_with_anchor(&anchor, &anchor) {
-                        Ok(s) => s,
+                        Ok(s) => {
+                            // R24 D7：回退成功也必须让用户看到——否则用户以为
+                            // 邮件丢了（其实在用默认目录）。横幅明示原目录与当前目录。
+                            s.push_startup_notice(format!(
+                                "原数据目录「{}」不可用（{err}），已临时使用默认目录「{}」。请检查磁盘/权限后重启以恢复原目录。",
+                                data_dir.display(), anchor.display()
+                            ));
+                            s
+                        }
                         // 回退仍失败：错误信息里同时保留两条原因，便于定位
                         Err(err2) => {
                             return Err(startup_fatal(
@@ -273,6 +328,9 @@ pub fn run() {
                 .resizable(true)
                 .center()
                 .build()?;
+            // 主窗口已可接管交互：解除 setup 期间的临时冻结。此前所有写请求
+            // 都收到 409，不会落进降级重试期间可能被丢弃的库。
+            app.state::<state::AppState>().finish_bootstrap();
             Ok(())
         })
         // M4-1 托盘常驻：关窗 = 隐藏主窗口（后台收件/定时发送继续），
@@ -407,82 +465,93 @@ fn spawn_seen_worker<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
     handle.state::<state::AppState>().set_seen_channel(tx);
     let worker_handle = handle.clone();
     std::thread::spawn(move || {
+        // R24 P1：panic 不得静默打死 worker；标志留在库里，重启后补发。
+        // catch_unwind 按轮调用，单轮异常只丢这一轮。
         let mut failures = 0u32;
         // 复查四 P2-1：冻结期丢掉的唤醒不能就此消失，解冻后要主动补一轮
         let mut thaw_pending = false;
         loop {
-            // failures == 0 且非待补发：阻塞等待唤醒；failures > 0 或 thaw_pending：
-            // 直接进入本轮（退避/解冻补偿不被 recv 阻塞架空）。
-            if failures == 0 && !thaw_pending {
-                loop {
-                    if shutdown_requested() {
-                        return;
-                    }
-                    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                        Ok(()) => break,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                    }
-                }
-                if !wait_or_stop(
-                    mail::seen::MERGE_WINDOW,
-                    std::time::Duration::from_millis(500),
-                ) {
-                    return;
-                }
-                while rx.try_recv().is_ok() {}
-            }
-            // 解冻补偿只做一轮，之后恢复常规等待
-            thaw_pending = false;
-            let state = worker_handle.state::<state::AppState>();
-            // R14：迁移冻结期不连 IMAP，也不写即将被抛弃的旧库。
-            // 复查四 P2-1：标志留在库里，但要记住「解冻后补一轮」，否则
-            // 迁移失败原地继续运行时这些行要等到用户再点一封才回写。
-            if state.migration_pending() {
-                eprintln!("[seen] 迁移冻结中，跳过本轮已读回写（解冻后自动补发，无需重启）");
-                failures = 0;
-                thaw_pending = true;
-                if !wait_or_stop(
-                    std::time::Duration::from_millis(500),
-                    std::time::Duration::from_millis(500),
-                ) {
-                    return;
-                }
-                continue;
-            }
-            match mail::seen::flush(&state, &mail::RealFetcher) {
-                Ok(n) => {
-                    if n > 0 {
-                        eprintln!("[seen] 已回写 {n} 封的服务器已读状态");
-                    }
-                    failures = 0;
-                }
-                Err(err) => {
-                    failures += 1;
-                    eprintln!("[seen] 回写失败（第 {failures} 次）：{err}");
-                    if failures >= mail::seen::MAX_ATTEMPTS {
-                        // 连续失败达上限：清标志放弃，避免永久重试（本地已读
-                        // 不受影响）。放弃失败（A6）只记日志不参与退避——
-                        // 标志仍在，下轮 flush 自然重试
-                        match mail::seen::abandon(&state) {
-                            Ok(n) if n > 0 => eprintln!(
-                                "[seen] 回写连续失败达上限，放弃 {n} 封的服务器已读同步（本地已读不受影响）"
-                            ),
-                            Ok(_) => {}
-                            Err(giveup_err) => eprintln!(
-                                "[seen] 放弃回写时清标志失败（标志仍待回写，下轮自动重试）：{giveup_err}"
-                            ),
+            let outcome = worker_round("seen", || {
+                // failures == 0 且非待补发：阻塞等待唤醒；failures > 0 或 thaw_pending：
+                // 直接进入本轮（退避/解冻补偿不被 recv 阻塞架空）。
+                if failures == 0 && !thaw_pending {
+                    loop {
+                        if shutdown_requested() {
+                            return WorkerRound::Stop;
                         }
-                        failures = 0;
-                        continue;
+                        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                            Ok(()) => break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                return WorkerRound::Stop
+                            }
+                        }
                     }
                     if !wait_or_stop(
-                        mail::seen::backoff(failures),
-                        std::time::Duration::from_secs(2),
+                        mail::seen::MERGE_WINDOW,
+                        std::time::Duration::from_millis(500),
                     ) {
-                        return;
+                        return WorkerRound::Stop;
+                    }
+                    while rx.try_recv().is_ok() {}
+                }
+                // 解冻补偿只做一轮，之后恢复常规等待
+                thaw_pending = false;
+                let state = worker_handle.state::<state::AppState>();
+                // R14：迁移冻结期不连 IMAP，也不写即将被抛弃的旧库。
+                // 复查四 P2-1：标志留在库里，但要记住「解冻后补一轮」，否则
+                // 迁移失败原地继续运行时这些行要等到用户再点一封才回写。
+                if state.migration_pending() {
+                    eprintln!("[seen] 迁移冻结中，跳过本轮已读回写（解冻后自动补发，无需重启）");
+                    failures = 0;
+                    thaw_pending = true;
+                    if !wait_or_stop(
+                        std::time::Duration::from_millis(500),
+                        std::time::Duration::from_millis(500),
+                    ) {
+                        return WorkerRound::Stop;
+                    }
+                    return WorkerRound::Continue;
+                }
+                match mail::seen::flush(&state, &mail::RealFetcher) {
+                    Ok(n) => {
+                        if n > 0 {
+                            eprintln!("[seen] 已回写 {n} 封的服务器已读状态");
+                        }
+                        failures = 0;
+                    }
+                    Err(err) => {
+                        failures += 1;
+                        eprintln!("[seen] 回写失败（第 {failures} 次）：{err}");
+                        if failures >= mail::seen::MAX_ATTEMPTS {
+                            // 连续失败达上限：清标志放弃，避免永久重试（本地已读
+                            // 不受影响）。放弃失败（A6）只记日志不参与退避——
+                            // 标志仍在，下轮 flush 自然重试
+                            match mail::seen::abandon(&state) {
+                                Ok(n) if n > 0 => eprintln!(
+                                    "[seen] 回写连续失败达上限，放弃 {n} 封的服务器已读同步（本地已读不受影响）"
+                                ),
+                                Ok(_) => {}
+                                Err(giveup_err) => eprintln!(
+                                    "[seen] 放弃回写时清标志失败（标志仍待回写，下轮自动重试）：{giveup_err}"
+                                ),
+                            }
+                            failures = 0;
+                            return WorkerRound::Continue;
+                        }
+                        if !wait_or_stop(
+                            mail::seen::backoff(failures),
+                            std::time::Duration::from_secs(2),
+                        ) {
+                            return WorkerRound::Stop;
+                        }
                     }
                 }
+                WorkerRound::Continue
+            });
+            match outcome {
+                Some(WorkerRound::Continue) => continue,
+                _ => return,
             }
         }
     });
@@ -497,21 +566,6 @@ fn spawn_seen_worker<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
 /// （注释称"即时生效"不成立）。分片后设置改动最多 30s 生效（审计 P2-17）。
 fn spawn_fetch_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
     std::thread::spawn(move || {
-        if !wait_or_stop(
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_secs(1),
-        ) {
-            return;
-        }
-        let state = handle.state::<state::AppState>();
-        let on_start = state
-            .get(state::keys::SYNC_ON_START)
-            .flatten()
-            .map(|v| v != "false")
-            .unwrap_or(true);
-        if on_start {
-            state.start_fetch();
-        }
         // 间隔读取（秒；0 = 仅手动）
         let read_interval = |handle: &tauri::AppHandle<R>| -> u64 {
             handle
@@ -522,47 +576,73 @@ fn spawn_fetch_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
                 .and_then(|v| v.parse::<u64>().ok().map(state::clamp_sync_interval_min))
                 .unwrap_or(30)
         };
+        let mut started = false;
         loop {
-            let mut interval = read_interval(&handle);
-            if interval == 0 {
-                // 仅手动：小睡后重读，不触发（也避免忙等）
-                if !wait_or_stop(
-                    std::time::Duration::from_secs(30),
-                    std::time::Duration::from_secs(5),
-                ) {
-                    return;
+            let outcome = worker_round("fetch", || {
+                if !started {
+                    if !wait_or_stop(
+                        std::time::Duration::from_secs(2),
+                        std::time::Duration::from_secs(1),
+                    ) {
+                        return WorkerRound::Stop;
+                    }
+                    let state = handle.state::<state::AppState>();
+                    let on_start = state
+                        .get(state::keys::SYNC_ON_START)
+                        .flatten()
+                        .map(|v| v != "false")
+                        .unwrap_or(true);
+                    if on_start {
+                        state.start_fetch();
+                    }
+                    started = true;
                 }
-                continue;
-            }
-            let mut waited = 0u64;
-            loop {
-                if !wait_or_stop(
-                    std::time::Duration::from_secs(30),
-                    std::time::Duration::from_secs(5),
-                ) {
-                    return;
+                let mut interval = read_interval(&handle);
+                if interval == 0 {
+                    // 仅手动：小睡后重读，不触发（也避免忙等）
+                    if !wait_or_stop(
+                        std::time::Duration::from_secs(30),
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        return WorkerRound::Stop;
+                    }
+                    return WorkerRound::Continue;
                 }
-                waited += 30;
-                let now = read_interval(&handle);
-                if now != interval {
-                    interval = now;
-                    if interval == 0 {
+                let mut waited = 0u64;
+                loop {
+                    if !wait_or_stop(
+                        std::time::Duration::from_secs(30),
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        return WorkerRound::Stop;
+                    }
+                    waited += 30;
+                    let now = read_interval(&handle);
+                    if now != interval {
+                        interval = now;
+                        if interval == 0 {
+                            return WorkerRound::Continue;
+                        }
+                    }
+                    if waited >= interval.saturating_mul(60) {
                         break;
                     }
                 }
-                if waited >= interval.saturating_mul(60) {
-                    break;
+                if interval > 0 {
+                    let st = handle.state::<state::AppState>();
+                    // 后台更新进行中：本次定时触发直接忽略（不排队、不叠加线程）。
+                    // start_fetch 内部 CAS 亦兜底，这里提前短路主要是语义明确 + 少一次调用
+                    if st.fetch_snapshot().running {
+                        eprintln!("[fetch] 定时触发时已有收件进行中，忽略本次");
+                    } else {
+                        st.start_fetch();
+                    }
                 }
-            }
-            if interval > 0 {
-                let st = handle.state::<state::AppState>();
-                // 后台更新进行中：本次定时触发直接忽略（不排队、不叠加线程）。
-                // start_fetch 内部 CAS 亦兜底，这里提前短路主要是语义明确 + 少一次调用
-                if st.fetch_snapshot().running {
-                    eprintln!("[fetch] 定时触发时已有收件进行中，忽略本次");
-                } else {
-                    st.start_fetch();
-                }
+                WorkerRound::Continue
+            });
+            match outcome {
+                Some(WorkerRound::Continue) => continue,
+                _ => return,
             }
         }
     });
@@ -572,37 +652,47 @@ fn spawn_fetch_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
 /// 策略每轮重读；失败仅记日志，下轮再试。
 fn spawn_clean_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
     std::thread::spawn(move || {
-        if !wait_or_stop(
-            std::time::Duration::from_secs(30),
-            std::time::Duration::from_secs(5),
-        ) {
-            return;
-        }
-        // 复查四 P2-1：冻结期跳过的清理不能等满下一个 24h，解冻后立刻补一轮
-        let mut thaw_pending: bool;
+        let mut first = true;
         loop {
-            let state = handle.state::<state::AppState>();
-            if state.migration_pending() {
-                let why = match state.migration_phase() {
-                    state::MigrationPhase::Running => "迁移进行中",
-                    _ => "迁移待重启",
-                };
-                eprintln!("[clean] {why}，跳过本轮清理");
-                thaw_pending = true;
-            } else {
-                if let Err(err) = clean::run(&state) {
-                    eprintln!("[clean] 清理器执行失败：{err}");
+            let outcome = worker_round("clean", || {
+                if first {
+                    if !wait_or_stop(
+                        std::time::Duration::from_secs(30),
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        return WorkerRound::Stop;
+                    }
+                    first = false;
                 }
-                thaw_pending = false;
-            }
-            // 冻结期/刚解冻时用 30s 分片轮询，正常态仍维持 24h 周期
-            let period = if thaw_pending {
-                std::time::Duration::from_secs(30)
-            } else {
-                std::time::Duration::from_secs(24 * 3600)
-            };
-            if !wait_or_stop(period, std::time::Duration::from_secs(30)) {
-                return;
+                let state = handle.state::<state::AppState>();
+                // 复查四 P2-1：冻结期跳过的清理不能等满下一个 24h，解冻后立刻补一轮
+                let thaw_pending = if state.migration_pending() {
+                    let why = match state.migration_phase() {
+                        state::MigrationPhase::Running => "迁移进行中",
+                        _ => "迁移待重启",
+                    };
+                    eprintln!("[clean] {why}，跳过本轮清理");
+                    true
+                } else {
+                    if let Err(err) = clean::run(&state) {
+                        eprintln!("[clean] 清理器执行失败：{err}");
+                    }
+                    false
+                };
+                // 冻结期/刚解冻时用 30s 分片轮询，正常态仍维持 24h 周期
+                let period = if thaw_pending {
+                    std::time::Duration::from_secs(30)
+                } else {
+                    std::time::Duration::from_secs(24 * 3600)
+                };
+                if !wait_or_stop(period, std::time::Duration::from_secs(30)) {
+                    return WorkerRound::Stop;
+                }
+                WorkerRound::Continue
+            });
+            match outcome {
+                Some(WorkerRound::Continue) => continue,
+                _ => return,
             }
         }
     });
@@ -615,23 +705,34 @@ fn spawn_clean_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
 /// 同一轮兼作托盘角标兑底刷新：每 10 轮（20s）一次，保持原有节奏
 fn spawn_send_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
     std::thread::spawn(move || {
-        let dispatched = mail::dispatch_due_scheduled(&handle.state::<state::AppState>());
-        if dispatched > 0 {
-            eprintln!("[sched] 启动补发定时邮件 {dispatched} 封");
-        }
         let mut tick = 0u32;
+        let mut boot_scan = false;
         loop {
-            if !wait_or_stop(
-                std::time::Duration::from_secs(2),
-                std::time::Duration::from_secs(1),
-            ) {
-                return;
-            }
-            let state = handle.state::<state::AppState>();
-            mail::dispatch_due_scheduled(&state);
-            tick += 1;
-            if tick.is_multiple_of(10) {
-                tray::refresh_badge(&handle);
+            let outcome = worker_round("sched", || {
+                if !boot_scan {
+                    let dispatched = mail::dispatch_due_scheduled(&handle.state::<state::AppState>());
+                    if dispatched > 0 {
+                        eprintln!("[sched] 启动补发定时邮件 {dispatched} 封");
+                    }
+                    boot_scan = true;
+                }
+                if !wait_or_stop(
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(1),
+                ) {
+                    return WorkerRound::Stop;
+                }
+                let state = handle.state::<state::AppState>();
+                mail::dispatch_due_scheduled(&state);
+                tick += 1;
+                if tick.is_multiple_of(10) {
+                    tray::refresh_badge(&handle);
+                }
+                WorkerRound::Continue
+            });
+            match outcome {
+                Some(WorkerRound::Continue) => continue,
+                _ => return,
             }
         }
     });

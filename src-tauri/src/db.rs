@@ -7,7 +7,13 @@
 //! - 时间戳一律 epoch 秒（展示层 jiff 格式化）
 
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// 每个数据库路径每进程只做一次 quick_check（审计 R24 独立复审 P2）。
+/// `notify::on_fetch_finished` 每轮收件都会 `db::open`，若每次全库扫描，
+/// 数万封的大库会被拖慢；失败路径不入集合，下一轮仍会重试并清标记。
+static QUICK_CHECKED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
 
 /// 打开（不存在则创建）数据库并完成 PRAGMA 与 schema 初始化。
 ///
@@ -34,7 +40,53 @@ pub fn open(db_path: &Path) -> rusqlite::Result<Connection> {
         Ok(s.to_lowercase())
     })?;
     migrate(&mut conn)?;
+    // R24 D3：页级完整性检查。quick_check 只查页结构、不校验索引一致性，
+    // 代价与库大小线性相关但远低于完整 check；失败不阻断启动（外置盘暂时
+    // 不可达/超大库误判时仍能进应用），改为落标记供 UI 提示「数据库可能损坏」。
+    // 独立复审 P2：只在该路径首次 open 时检查，避免每轮收件的 db::open 全库扫描。
+    quick_check_once(db_path, &conn);
     Ok(conn)
+}
+
+fn quick_check_once(db_path: &Path, conn: &Connection) {
+    let key = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let checked = QUICK_CHECKED
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let mut set = checked.lock().unwrap_or_else(|e| e.into_inner());
+    if set.contains(&key) {
+        return;
+    }
+    let marker = check_failed_marker(db_path);
+    if let Err(err) = quick_check_report(conn) {
+        let _ = std::fs::write(
+            &marker,
+            format!("数据库完整性检查失败：{err}\n请备份 corpmail.db 后检查磁盘。\n"),
+        );
+        eprintln!("[db] 完整性检查失败（不阻断启动）：{err}；标记 {}", marker.display());
+        return;
+    }
+    // 上次检查失败但本次恢复：清标记，避免横幅长期滞留
+    if marker.exists() {
+        let _ = std::fs::remove_file(&marker);
+    }
+    set.insert(key);
+}
+
+/// `PRAGMA quick_check`：返回 Ok(()) 表示「ok」，否则带 SQLite 原文错误。
+pub fn quick_check_report(conn: &Connection) -> Result<(), String> {
+    let result: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    if result.eq_ignore_ascii_case("ok") {
+        Ok(())
+    } else {
+        Err(result)
+    }
+}
+
+/// 数据库完整性失败标记路径（UI 提示用；存在即需提示）。
+pub fn check_failed_marker(db_path: &Path) -> PathBuf {
+    db_path.with_extension("db.check-failed")
 }
 
 /// schema 版本（结构性变更时 +1 并在 MIGRATIONS 追加增量）

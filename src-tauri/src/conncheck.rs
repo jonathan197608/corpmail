@@ -47,12 +47,23 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_TESTS: usize = 3;
 
 /// 槽位凭证：由**后台线程**持有，线程终了才释放。超时返回不释放，
-/// 这样挂在黑洞连接上的线程会一直占着名额，第 4 次起直接失败。
-struct TestSlot(Arc<AtomicUsize>);
+/// 这样挂在黑洞连接上的线程会一直占着名额，第 4 次起直接失败（R8）。
+///
+/// R24 D2：`released` 让「线程终了」与「冷却回收」对同一槽位只减一次——
+/// 谁先把 false CAS 成 true，谁负责 `active.fetch_sub(1)`。
+struct TestSlot {
+    active: Arc<AtomicUsize>,
+    released: Arc<AtomicBool>,
+}
 
 impl Drop for TestSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if !self
+            .released
+            .swap(true, Ordering::SeqCst)
+        {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -61,6 +72,43 @@ impl Drop for TestSlot {
 /// 避免第 12 轮审计指出的误导文案：旧提示一律说「稍候再试」，用户重试几十次
 /// 后仍锁死，只能盲猜要重启应用。
 static LEAKED_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+/// R24 D2 根治：黑洞线程无法 kill，但其占用的槽位不能在冷却期后永久失效。
+/// 超时认领时把 (active, released, 到期时刻) 登记到全局队列；每次测试入口
+/// 先回收到期项——CAS released false→true 成功者 `active.fetch_sub(1)`，
+/// 与线程终了时的 drop 精确配对（只减一次）。
+/// 保留 R8「3 次锁死」短期语义：冷却期内依旧拒绝第 4 次；冷却期后自恢复。
+const LEAK_COOLDOWN: Duration = Duration::from_secs(60);
+type LeakEntry = (Arc<AtomicUsize>, Arc<AtomicBool>, Instant);
+static LEAKED_ENTRIES: std::sync::OnceLock<std::sync::Mutex<Vec<LeakEntry>>> =
+    std::sync::OnceLock::new();
+
+fn leaked_entries() -> &'static std::sync::Mutex<Vec<LeakEntry>> {
+    LEAKED_ENTRIES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// 回收冷却期已满的泄漏槽位。返回本次回收数量（测试可断言）。
+fn reap_expired_leaks(now: Instant) -> usize {
+    let mut guard = leaked_entries().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reaped = 0usize;
+    guard.retain(|(active, released, at)| {
+        if now.duration_since(*at) < LEAK_COOLDOWN {
+            return true;
+        }
+        // CAS 成功 = 线程还没终了，由我们归还槽位；失败 = 线程已归还，跳过
+        if !released.swap(true, Ordering::SeqCst) {
+            active.fetch_sub(1, Ordering::SeqCst);
+            reaped += 1;
+        }
+        false
+    });
+    if reaped > 0 {
+        let _ = LEAKED_SLOTS.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            n.checked_sub(reaped)
+        });
+    }
+    reaped
+}
 
 /// 超时放弃与线程回收对同一令牌做一次 swap：谁 swap 出 false 谁负责记账。
 /// 旧实现用「先 store(true) 再 fetch_add」/「先 load 再 fetch_sub」两次独立
@@ -80,7 +128,8 @@ fn claim_leaked_slot(settled: &AtomicBool, leaked: &AtomicUsize, from_thread: bo
 
 fn slot_busy_message(max: usize, leaked: usize) -> String {
     if leaked > 0 {
-        format!("连接测试线程无响应（{leaked} 个未回收），请检查服务器地址与端口并重启应用后重试")
+        // R24 D2：冷却回收 60s 后自动归还槽位，不再要求用户重启
+        format!("连接测试线程无响应（{leaked} 个未回收），请检查服务器地址与端口，约 1 分钟后自动恢复")
     } else {
         format!("测试连接过于频繁（并发上限 {max}），请稍候再试")
     }
@@ -106,7 +155,14 @@ fn with_timeout_limited(
         let leaked = LEAKED_SLOTS.load(Ordering::SeqCst);
         return TestOutcome::fail(0, slot_busy_message(max, leaked));
     }
-    let slot = TestSlot(active);
+    let released = Arc::new(AtomicBool::new(false));
+    let slot = TestSlot {
+        active: Arc::clone(&active),
+        released: Arc::clone(&released),
+    };
+    // R24 D2：调用方超时认领时登记「冷却回收器」，60s 后自动归还槽位
+    let leak_active = Arc::clone(&active);
+    let leak_released = Arc::clone(&released);
     let settled = Arc::new(AtomicBool::new(false));
     let thread_settled = Arc::clone(&settled);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -138,9 +194,12 @@ fn with_timeout_limited(
         claim_leaked_slot(&thread_settled, &LEAKED_SLOTS, true);
     });
     let started = Instant::now();
-    match rx.recv_timeout(timeout) {
+    let outcome = match rx.recv_timeout(timeout) {
         Ok(outcome) => outcome,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // 先让 claim_leaked_slot 裁决本轮到底算不算泄漏；只有调用方认领
+            // 成功才登记冷却回收器。早登记会让「后台稍后正常返回」也被冷却
+            // 锁 60s（独立复审 P2）。
             claim_leaked_slot(&settled, &LEAKED_SLOTS, false);
             TestOutcome::fail(
                 started.elapsed().as_millis() as u64,
@@ -160,13 +219,24 @@ fn with_timeout_limited(
                 "连接测试线程异常终止，请重试；若持续出现请重启应用",
             )
         }
+    };
+    // 判完再登记，且仍以 settled 裁决为准：只有「调用方认领 + 后台未认领」
+    // 的黑洞槽位才进冷却表，正常完成/通道异常断开都不占 60s。
+    if settled.load(Ordering::SeqCst)
+        && let Ok(mut q) = leaked_entries().lock()
+    {
+        q.push((leak_active, leak_released, Instant::now()));
     }
+    outcome
 }
 
 fn with_timeout(f: impl FnOnce() -> TestOutcome + Send + 'static) -> TestOutcome {
     // 全局 static 无法直接装进 Arc，用 OnceLock 只初始化一次
     static GLOBAL: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
     let active = GLOBAL.get_or_init(|| Arc::new(AtomicUsize::new(0))).clone();
+    // R24 D2：每次测试前先回收冷却期满的泄漏槽位——黑洞线程无法 kill，
+    // 但其名额在 60s 后自动归还，用户不再需要盲目重启应用。
+    reap_expired_leaks(Instant::now());
     with_timeout_limited(f, active, MAX_CONCURRENT_TESTS, TEST_TIMEOUT)
 }
 

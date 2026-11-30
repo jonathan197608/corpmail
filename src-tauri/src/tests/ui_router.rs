@@ -2045,8 +2045,8 @@ fn compose_send_enqueues_and_redirects() {
     assert!(
         resp.extra_headers
             .iter()
-            .any(|(k, v)| k == "HX-Redirect" && v == "/?just_sent=1"),
-        "发送应回来源列表页（无上下文 → 默认收件箱）且带 just_sent（M1-6）：{:?}",
+            .any(|(k, v)| k == "HX-Redirect" && v.starts_with("/?just_sent=1") && v.contains("&scheduled_at=")),
+        "发送应回来源列表页（无上下文 → 默认收件箱）且带 just_sent + scheduled_at（M1-6/R24 D8）：{:?}",
         resp.extra_headers
     );
     let (status, folder): (String, String) = state.with_conn(|c| {
@@ -2122,8 +2122,8 @@ fn compose_send_html_mode_keeps_body() {
     assert!(
         resp.extra_headers
             .iter()
-            .any(|(k, v)| k == "HX-Redirect" && v == "/?just_sent=1"),
-        "发送应回来源列表页（默认收件箱）且带 just_sent：{:?}",
+            .any(|(k, v)| k == "HX-Redirect" && v.starts_with("/?just_sent=1") && v.contains("&scheduled_at=")),
+        "发送应回来源列表页（默认收件箱）且带 just_sent + scheduled_at：{:?}",
         resp.extra_headers
     );
     let detail = body(&route(
@@ -2440,9 +2440,10 @@ fn compose_send_redirect_keeps_list_context() {
         .find(|(k, _)| k == "HX-Redirect")
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
-    assert_eq!(
-        loc, "/?folder=inbox&unread=1&q=%E6%BF%80%E5%8A%B1&page=2&just_sent=1",
-        "发送后回来源列表页（保持过滤/翻页/文件夹）且带 just_sent：{loc}"
+    assert!(
+        loc.starts_with("/?folder=inbox&unread=1&q=%E6%BF%80%E5%8A%B1&page=2&just_sent=1")
+            && loc.contains("&scheduled_at="),
+        "发送后回来源列表页（保持过滤/翻页/文件夹）且带 just_sent + scheduled_at：{loc}"
     );
     // 详情页返回链接还原过滤（folder=inbox 显式携带）
     let detail = body(&route(
@@ -2626,9 +2627,9 @@ fn forward_compose_redirect_keeps_source_folder() {
         .find(|(k, _)| k == "HX-Redirect")
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
-    assert_eq!(
-        loc, "/?folder=sent&just_sent=2",
-        "转发发送后应回来源文件夹列表（发件箱）且带 just_sent（种子占 id=1，新草稿=2）：{loc}"
+    assert!(
+        loc.starts_with("/?folder=sent&just_sent=2") && loc.contains("&scheduled_at="),
+        "转发发送后应回来源文件夹列表（发件箱）且带 just_sent + scheduled_at（种子占 id=1，新草稿=2）：{loc}"
     );
     cleanup(&dir);
 }
@@ -2739,15 +2740,18 @@ fn compose_send_is_idempotent_on_repeat() {
             },
         );
         // A1 后语义：两轮都处于草稿态（无调度线程时窗口未到期），
-        // 重复提交 = 重新确认发送 → 重置撤销窗口并再次带 just_sent
-        let expected = "/?just_sent=1";
+        // 重复提交 = 重新确认发送 → 重置撤销窗口并再次带 just_sent。
+        // R24 D8：跳转带服务端 scheduled_at（绝对 epoch 秒），前端据此起算倒计时。
+        let redirect = resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k == "HX-Redirect")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
         assert!(
-            resp.extra_headers
-                .iter()
-                .any(|(k, v)| k == "HX-Redirect" && v == expected),
-            "第 {} 轮回跳失败（首轮带 just_sent / 幂等轮不带）：{:?}",
-            i + 1,
-            resp.extra_headers
+            redirect.starts_with("/?just_sent=1") && redirect.contains("&scheduled_at="),
+            "第 {} 轮回跳须带 just_sent + scheduled_at：{redirect}",
+            i + 1
         );
     }
     let total: i64 = state.with_conn(|c| {
@@ -11465,7 +11469,7 @@ fn p101_p102_send_window_route_errors_are_surfaced() {
         "撤销写失败必须回 500，不能提示窗口已过"
     );
     let sched_at = SRC
-        .find("schedule_send_in(state, id, UNDO_SEND_SECS)")
+        .find("schedule_send_in_with_at(state, id, UNDO_SEND_SECS)")
         .expect("发送须设置撤销窗口");
     let sched = &SRC[sched_at..SRC[sched_at..]
         .find("Resp::hx_redirect(&target)")
@@ -11999,12 +12003,12 @@ fn r20_compose_send_cas_miss_shows_fixed_feedback() {
     ))
     .expect("源码可读");
     let at = src
-        .find("match mail::schedule_send_in(state, id, UNDO_SEND_SECS)")
+        .find("match mail::schedule_send_in_with_at(state, id, UNDO_SEND_SECS)")
         .expect("撤销窗口 CAS 调用点存在");
     let end = src[at..].find("\n            }\n").expect("match 右边界");
     let body = &src[at..at + end];
     assert!(
-        body.contains("Ok(false) => return send_cas_miss_redirect(id)"),
+        body.contains("Ok(None) => return send_cas_miss_redirect(id)"),
         "CAS miss 分支必须回显固定文案，不能只 eprintln：{body}"
     );
 }
@@ -12649,4 +12653,321 @@ fn r23_batch_delete_file_io_outside_store_lock() {
         io > close && prune > close,
         "批量删除的文件 IO 必须在全局 store 锁外：{body}"
     );
+}
+
+#[test]
+fn r24_undo_window_autosave_rejects_body_edit() {
+    // R24 D1：撤销窗口（scheduled_at ∈ (now, now+9]）内的草稿已被发送意图锁定，
+    // 另一标签页 autosave 若覆盖正文，9s 后按新正文投递。必须拒绝并给出提示。
+    let (state, dir) = temp_state("r24-undo-autosave");
+    state
+        .set_batch(&[(keys::ACCOUNT_PREFIX, "demo"), (keys::DISPLAY_NAME, "张伟")])
+        .unwrap();
+    let future = mail::now_epoch() + UNDO_SEND_SECS - 1;
+    let id = mail::save_draft(
+        &state,
+        &mail::DraftInput {
+            id: None,
+            from_addr: "demo@chinatelecom.cn".into(),
+            from_name: "张伟".into(),
+            to_addrs: "peer@x.cn".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "原主题".into(),
+            body_text: "原正文".into(),
+            in_reply_to: None,
+            scheduled_at: future,
+        },
+    )
+    .unwrap();
+    let body = body(&route(
+        &state,
+        &assets(),
+        &req(
+            "POST",
+            "/compose/autosave",
+            &form(&[
+                ("draft_id", &id.to_string()),
+                ("to_addrs", "peer@x.cn"),
+                ("subject", "篡改主题"),
+                ("body_text", "篡改正文"),
+                // R24 D1：编辑发生在发送之后（send_at = future - 9 < now）
+                ("form_edit_at", &(mail::now_epoch() + 1).to_string()),
+            ]),
+        ),
+        &FakeTester { smtp_ok: true, imap_ok: true },
+    ));
+    assert!(body.contains("\"ok\":false"), "撤销窗口内 autosave 须拒绝：{body}");
+    assert!(body.contains("撤销"), "须提示先撤销：{body}");
+    let (subject, text): (String, String) = state.with_conn(|c| {
+        c.query_row(
+            "SELECT subject, body_text FROM emails WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(subject, "原主题", "拒改后主题不得变");
+    assert_eq!(text, "原正文", "拒改后正文不得变");
+    cleanup(&dir);
+}
+
+#[test]
+fn r24_future_schedule_autosave_still_allowed() {
+    // R24 D1 对照：远期定时（>now+9）不锁正文，autosave 仍可编辑（复查五 P1-1）。
+    // 独立复审 P1：必须带 form_edit_at——真实浏览器隐藏域恒存在，缺字段会
+    // 让 D1 分支整体短路，测不出「滑入窗口的旧定时被误拒」。
+    let (state, dir) = temp_state("r24-future-autosave");
+    state
+        .set_batch(&[(keys::ACCOUNT_PREFIX, "demo"), (keys::DISPLAY_NAME, "张伟")])
+        .unwrap();
+    let future = mail::now_epoch() + 3600;
+    let id = mail::save_draft(
+        &state,
+        &mail::DraftInput {
+            id: None,
+            from_addr: "demo@chinatelecom.cn".into(),
+            from_name: "张伟".into(),
+            to_addrs: "peer@x.cn".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "原主题".into(),
+            body_text: "原正文".into(),
+            in_reply_to: None,
+            scheduled_at: future,
+        },
+    )
+    .unwrap();
+    let body = body(&route(
+        &state,
+        &assets(),
+        &req(
+            "POST",
+            "/compose/autosave",
+            &form(&[
+                ("draft_id", &id.to_string()),
+                ("to_addrs", "peer@x.cn"),
+                ("body_text", "远期定时编辑正文"),
+                // 模拟「距投递 8 秒时编辑」：编辑时刻晚于 send_at_ms，
+                // 但这封邮件从未点发送，必须放行。
+                ("form_edit_at", &((future - 8) * 1000).to_string()),
+            ]),
+        ),
+        &FakeTester { smtp_ok: true, imap_ok: true },
+    ));
+    assert!(body.contains("\"ok\":true"), "远期定时须放行 autosave：{body}");
+    let text: String = state.with_conn(|c| {
+        c.query_row("SELECT body_text FROM emails WHERE id=?1", [id], |r| r.get(0))
+            .unwrap()
+    });
+    assert_eq!(text, "远期定时编辑正文", "远期定时正文须被更新");
+    cleanup(&dir);
+}
+
+#[test]
+fn r24_startup_notice_renders_in_list_banner() {
+    // R24 D6/D7/D3：启动期异常提示须在列表顶栏渲染为横幅，用户进应用必见。
+    let (state, dir) = temp_state("r24-startup-notice");
+    state.set_batch(&[(keys::ACCOUNT_PREFIX, "demo")]).unwrap();
+    state.push_startup_notice("原数据目录不可用，已临时使用默认目录");
+    let html = body(&route(
+        &state,
+        &assets(),
+        &req("GET", "/", b""),
+        &FakeTester { smtp_ok: true, imap_ok: true },
+    ));
+    assert!(
+        html.contains("startup-notice") && html.contains("原数据目录不可用"),
+        "启动提示须渲染为横幅：{html}"
+    );
+    // 无提示时不得出现空横幅
+    let (state2, dir2) = temp_state("r24-startup-notice-none");
+    state2.set_batch(&[(keys::ACCOUNT_PREFIX, "demo")]).unwrap();
+    let html2 = body(&route(
+        &state2,
+        &assets(),
+        &req("GET", "/", b""),
+        &FakeTester { smtp_ok: true, imap_ok: true },
+    ));
+    assert!(!html2.contains("startup-notice"), "无提示时不得渲染横幅");
+    cleanup(&dir);
+    cleanup(&dir2);
+}
+
+/// R24 D4：会阻塞直到收到放行信号的连接测试器，用于观测路由在途计数。
+struct BlockingTester {
+    entered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl ConnTester for BlockingTester {
+    fn smtp(
+        &self,
+        _host: &str,
+        _port: u16,
+        _mode: crate::net::TlsMode,
+        _account: &str,
+        _password: &str,
+    ) -> TestOutcome {
+        self.entered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let rx = self
+            .release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = rx.recv();
+        TestOutcome {
+            ok: true,
+            elapsed_ms: 0,
+            detail: String::new(),
+        }
+    }
+
+    fn imap(
+        &self,
+        _host: &str,
+        _port: u16,
+        _mode: crate::net::TlsMode,
+        _account: &str,
+        _password: &str,
+    ) -> TestOutcome {
+        self.smtp(_host, _port, _mode, _account, _password)
+    }
+}
+
+#[test]
+fn r24_route_holds_side_effect_guard_until_response_done() {
+    let (state, dir) = temp_state("r24-route-inflight");
+    let state = std::sync::Arc::new(state);
+    let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tester = BlockingTester {
+        entered: std::sync::Arc::clone(&entered),
+        release: std::sync::Arc::new(std::sync::Mutex::new(rx)),
+    };
+    let r = req(
+        "POST",
+        "/settings/account/test-smtp",
+        &form(&[("account_prefix", "unit"), ("password", "pw")]),
+    );
+    let s = std::sync::Arc::clone(&state);
+    let worker = std::thread::spawn(move || route(&s, &assets(), &r, &tester));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !entered.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        entered.load(std::sync::atomic::Ordering::SeqCst),
+        "请求应进入动态处理，测试器必须被调用"
+    );
+    assert_eq!(
+        state.side_effect_inflight(),
+        1,
+        "写请求在路由处理期间必须计入迁移 fence"
+    );
+    tx.send(()).expect("放行信号须送达");
+    let _ = worker.join().expect("路由线程不得 panic");
+    assert_eq!(
+        state.side_effect_inflight(),
+        0,
+        "响应完成后必须自动退场，否则迁移永远等不到空闲"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn r24_migration_trigger_request_is_not_counted_as_inflight_write() {
+    // 迁移触发端点只置标志/启后台线程，若计入会让后台迁移等自己所在请求退场而超时。
+    assert!(side_effect_tracked(&req(
+        "POST",
+        "/settings/account/test-smtp",
+        b""
+    )));
+    assert!(!side_effect_tracked(&req(
+        "POST",
+        "/settings/storage/move",
+        b""
+    )));
+    assert!(!side_effect_tracked(&req("GET", "/", b"")));
+    assert!(side_effect_tracked(&req("GET", "/emails/fetch", b"")));
+}
+
+#[test]
+fn r24_route_registers_inflight_before_checking_freeze() {
+    // 独立复审 P1：若先判冻结再登记，后台迁移可在两次调用之间看到计数为 0
+    // 并完成快照。运行时读源码（避免 include_str! 变异期缓存），收窄到 route 头部。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/router.rs"),
+    )
+    .expect("router.rs 可读");
+    let start = src
+        .find("pub fn route<A: Assets>(")
+        .expect("route 函数存在");
+    let end = src[start..]
+        .find("if let Some(resp) = dynamic(")
+        .map(|p| start + p)
+        .unwrap_or(src.len());
+    let head = &src[start..end];
+    let register = head
+        .find("enter_side_effect(side_effect_tracked(req))")
+        .expect("route 必须登记在途写请求");
+    let freeze = head
+        .find("if state.migration_pending()")
+        .expect("route 必须判冻结");
+    assert!(
+        register < freeze,
+        "必须先登记再判冻结，否则迁移可在登记前完成快照：{head}"
+    );
+}
+
+#[test]
+fn r24_undo_window_rejects_subsecond_edit_after_send() {
+    // 独立复审 P2：秒级 form_edit_at 会把「发送后 0.5s 的编辑」判成发送前，
+    // 放行覆盖正文。前端已改 Date.now() 毫秒；后端必须按毫秒比较。
+    let (state, dir) = temp_state("r24-undo-subsecond");
+    state
+        .set_batch(&[(keys::ACCOUNT_PREFIX, "demo"), (keys::DISPLAY_NAME, "张伟")])
+        .unwrap();
+    let scheduled = mail::now_epoch() + UNDO_SEND_SECS;
+    let send_at = scheduled - UNDO_SEND_SECS;
+    let id = mail::save_draft(
+        &state,
+        &mail::DraftInput {
+            id: None,
+            from_addr: "demo@chinatelecom.cn".into(),
+            from_name: "张伟".into(),
+            to_addrs: "peer@x.cn".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "原主题".into(),
+            body_text: "原正文".into(),
+            in_reply_to: None,
+            scheduled_at: scheduled,
+        },
+    )
+    .unwrap();
+    // 秒值与 send_at 相同（旧实现放行），毫秒值晚 500ms（新实现拒绝）
+    let edit_ms = send_at * 1000 + 500;
+    let body = body(&route(
+        &state,
+        &assets(),
+        &req(
+            "POST",
+            "/compose/autosave",
+            &form(&[
+                ("draft_id", &id.to_string()),
+                ("to_addrs", "peer@x.cn"),
+                ("subject", "亚秒篡改"),
+                ("body_text", "亚秒篡改"),
+                ("form_edit_at", &edit_ms.to_string()),
+            ]),
+        ),
+        &FakeTester { smtp_ok: true, imap_ok: true },
+    ));
+    assert!(
+        body.contains("\"ok\":false"),
+        "发送后 0.5s 的编辑必须拒绝：{body}"
+    );
+    cleanup(&dir);
 }
