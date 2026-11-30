@@ -2,6 +2,8 @@
 
 本目录是商店上架的**配置、文案与截图**资产（MSIX 包体由 `scripts/build-msix.ps1`（PowerShell）在 Windows 上构建）。
 
+生产版本只发布两个渠道：NSIS 直装包与 Microsoft Store（MSIX）。macOS 仅用于本地开发与交叉构建 Windows 包，不产出 dmg、不作为分发目标。
+
 ## 目录结构
 
 ```

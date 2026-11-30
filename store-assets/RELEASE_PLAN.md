@@ -1,7 +1,8 @@
 # CorpMail · Microsoft Store 上架方案
 
-> 版本：v1.3（2026-11-26）｜目标版本 0.3.0｜保留名 JonathanHuang.corpmail
+> 版本：v1.4（2026-11-30）｜目标版本 0.3.0｜保留名 JonathanHuang.corpmail
 > 本文档为执行总纲：阶段、步骤、责任分工、提交物与回退策略。
+> v1.4 修订：明确生产版本只发布 NSIS（GitHub Release / 内网）与 Microsoft Store（MSIX）两个渠道；macOS 仅用于本地开发与交叉构建 Windows 包，不产出 dmg、不作为分发目标。
 > v1.3 修订：商店截图 5 张全部换为当前版本 E2E 实机渲染（原图为 2026-10-29
 > 旧 UI，设置页 4 tab / mailbox.toml，与 0.3.0 不符）；listing 隐私描述对齐
 > `PRIVACY.zh-CN.md`（远程图片默认关闭、凭据降级）、图标描述改为蓝白信封。
@@ -24,8 +25,9 @@
 [阶段 4] 发布与双渠道并存管理
 ```
 
-**渠道策略**：NSIS（GitHub Release 直发）与 Store（MSIX）长期并存。
+**渠道策略**：生产版本只发布 NSIS（GitHub Release / 内网）与 Microsoft Store（MSIX）两个渠道，长期并存。
 NSIS 面向公司内网/Server 2016 等无商店环境；Store 面向公网用户。
+macOS 仅作为本地开发与交叉构建 Windows 包的宿主，不产出 dmg、不进入生产发布交付。
 AppData 虚拟化已禁用，两渠道数据互通；单实例互斥不跨渠道，文档已注明
 "同机勿双渠道同时运行"。
 
@@ -71,7 +73,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-msix.ps1
 ### 提交物
 - `CorpMail_0.3.0.0_x64.msix`（上传商店）
 
-### 收尾（商店提交后，Mac 侧）
+### 收尾（商店提交后）
 - 打版本基线 tag（商店包提交后）：
    `git tag v0.3.0 && git push origin v0.3.0`
    （遵循 v0.1.0 / v0.2.3 惯例；tag 落在提交商店的最终 commit 上）
@@ -102,6 +104,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-msix.ps1
 
 ## 五、阶段 4：发布
 
+- 生产发布渠道固定为 NSIS（GitHub Release / 内网）与 Microsoft Store（MSIX）；无 macOS/dmg 发布物
 - 认证通过默认即发布（也可选手动发布）
 - 发布后动作：
   1. README 加商店徽章与链接（`https://apps.microsoft.com/detail/<Store ID>`，Store ID 在 Partner Center 的产品页查看后替换此处，未上架前不写死）

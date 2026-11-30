@@ -33,6 +33,7 @@ Microsoft Store 首发版本。相对 0.2.3 完成数据目录迁移后台化、
 - 发件显示名从发件箱推断；往来次数改为按直接往来统计。
 - 打包链：NSIS 使用自建 patched 工具链（规避 macOS libiconv 崩溃），WebView2 Bootstrapper 固定 SHA-256 校验；Windows 打包脚本内置 clippy 零告警门禁；MSIX 改用 WinApp CLI 出未签名商店提交包。
 - 移除 GitHub Actions 云端流水线，发版回归改为本机手动执行。
+- 生产发布渠道固定为 Windows 两个渠道：NSIS 直装包与 Microsoft Store（MSIX）；macOS 仅用于本地开发与交叉构建，不产出 dmg、不作为分发目标。
 - 废弃第三方云签名（SignPath）路线，NSIS 直装包明确不签名。
 
 ### 修复

@@ -28,7 +28,7 @@ Tauri 2 + htmx 构建，Rust 端渲染，运行时无 Node 依赖。预置中国
 
 ## 安装
 
-### Windows（商店 / 直发双渠道）
+### Windows（生产版本仅商店 / 直发双渠道）
 
 - **Microsoft Store（MSIX）**：商店渠道分发，认证后可从商店获取；安装包由 Microsoft 商店签名
 - **GitHub Release / 内网（NSIS）**：见 [Releases](https://github.com/jonathan197608/corpmail/releases)，运行 `CorpMail_x64-setup.exe` 默认安装到 `C:\Program Files\CorpMail`。该安装器**未做代码签名**，首次运行时 Windows SmartScreen 会提示「未知发布者」，需点「更多信息 → 仍要运行」
@@ -77,7 +77,7 @@ scripts/dev-macos.sh             # 构建 → 重签 → 启动
 
 不要直接用 `cargo tauri dev` 或 `cargo run`：链接器会给产物打 ad-hoc 签名，其 designated requirement 是 cdhash，每次重新链接都变；钥匙串条目的 ACL 按 DR 校验，于是每次构建后首次读密码都会弹授权窗口，点「始终允许」也只对当次 cdhash 生效。`dev-macos.sh` 在构建后用固定证书重签，DR 变为 `identifier + certificate leaf`，跨构建恒定。
 
-`tauri build` 打包时使用 `tauri.conf.json` 的 `bundle.macOS.signingIdentity`（默认 `CorpMail Local`）；需要临时换证书时用环境变量 `APPLE_SIGNING_IDENTITY` 覆盖。该证书**不在信任链内**，仅供本地签名，分发请改用 Developer ID 并公证。
+`tauri build` 打包时使用 `tauri.conf.json` 的 `bundle.macOS.signingIdentity`（默认 `CorpMail Local`）；需要临时换证书时用环境变量 `APPLE_SIGNING_IDENTITY` 覆盖。该证书**不在信任链内**，仅供本地开发。生产版本只发布 Windows NSIS 与 Microsoft Store（MSIX），macOS 不产出 dmg、不作为分发目标。
 
 ## 技术栈
 
@@ -100,11 +100,13 @@ scripts/dev-macos.sh             # 构建 → 重签 → 启动
 因此单独拿到 `corpmail.db`（备份、同步盘、误传）无法解出任何密码；密钥文件丢失
 则需重新输入一次密码。
 
-## Windows 发布物签名
+## Windows 生产发布物签名
+
+生产版本只发布 Windows 两个渠道：NSIS 直装包与 Microsoft Store（MSIX）。
 
 - **Microsoft Store（MSIX）**：由 Microsoft 商店在认证与分发时签名，安装时发布者为商店登记主体。
 - **GitHub Release / 内网（NSIS 直装包）**：**不签名**。项目此前评估过第三方免费云签名（SignPath Foundation），该路线已废弃并从构建链移除。直装包首次运行会出现 SmartScreen「未知发布者」提示，请核对 Release 页给出的 SHA-256 后再安装。
-- macOS 侧见上文「macOS 本地开发」：本地自签名证书仅在开发机使用，不可用于分发。
+- macOS 不作为生产发布渠道：本地自签名证书仅用于开发；仓库不产出或发布 dmg。
 
 ## 质量门禁与发布
 
@@ -149,15 +151,14 @@ cd e2e && CORPMAIL_E2E_BACKGROUND=1 CORPMAIL_E2E_NO_EXIT=1 CORPMAIL_E2E_HOME="$P
 
 ### 发版（本机手动）
 
-仓库不跑任何云端流水线，安装包一律在本机产出、手工挂到 Release：
+仓库不跑任何云端流水线。生产发布只覆盖 Windows 两个渠道：NSIS 直装包手工挂到 GitHub Release，MSIX 提交 Microsoft Store；macOS 仅用于本地开发与交叉构建 Windows 包，不作为发布目标。
 
 | 目标 | 命令 | 产物 |
 |---|---|---|
-| macOS（Apple Silicon） | `cd src-tauri && cargo tauri build --target aarch64-apple-darwin --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'` | `src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg` |
 | Windows 直发（NSIS） | `scripts/build-windows.sh` | `src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/*-setup.exe` |
 | Microsoft Store（MSIX） | Windows 侧跑 `scripts/build-msix.ps1` | `*.msix` |
 
-发版前先跑完上面的本地门禁；打到 `v*` 标签后仍由人工在 Releases 页上传产物并填写 SHA-256。
+发版前先跑完上面的本地门禁；NSIS 产物由人工在 Releases 页上传并填写 SHA-256，MSIX 走 Partner Center 提交，提交后再打 `v*` 标签。
 
 ### 应用内更新（暂未启用）
 
