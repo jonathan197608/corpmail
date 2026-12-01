@@ -104,6 +104,40 @@ test('R31 95-migration 与 phase2/08 的 goto 后必须有目标页特征守卫'
     }
 });
 
+test('R32 README 门禁须含变异锚点自检命令', () => {
+    const readme = read('README.md');
+    const gate = readme.slice(readme.indexOf('### 本地门禁'), readme.indexOf('E2E 三个阶段'));
+    assert.match(gate, /python3 e2e\/check-mutation-anchors\.py/,
+        '本地门禁代码块须先跑锚点唯一性自检');
+    assert.match(gate, /exit 1=锚点漂移/, '须注明 exit 1 的含义，避免把锚点错误当 KILL');
+});
+
+test('R32 CHANGELOG 首个版本块不得早于素材定稿日期冒充已首发', () => {
+    const changelog = read('CHANGELOG.md');
+    const first = changelog.match(/## \[([^\]]+)\] - (\S+)/);
+    assert.ok(first, 'CHANGELOG 须有版本块');
+    assert.notEqual(first[2], '2026-11-25', '0.3.0 未实际发布，日期不得写成 11-25');
+});
+
+test('R32 E2b 须等服务端「已保存」并二次从服务端读，不得只等本地输入值', () => {
+    const src = read('e2e/specs/03-settings.spec.mjs');
+    const at = src.indexOf("it('E2b 同步间隔保存回显");
+    assert.ok(at >= 0, 'E2b 用例存在');
+    const body = src.slice(at, src.indexOf("\n  })", at));
+    assert.match(body, /waitText\('#settings-pane \.test-result\.ok', '已保存'/,
+        '须等服务端保存标记，证明 POST+swap 发生');
+    assert.match(body, /goto\('\/settings\/sync'\)[\s\S]*waitPaneVisible\(\)/,
+        '须二次 goto 并等 pane 挂载后从服务端读值');
+    assert.doesNotMatch(body, /waitUntil\(\s*async \(\) => \(await \$\('input\[name="sync_interval_min"\]'\)\.getValue\(\)\) === '5'/,
+        '不得再用 setValue 后等同一 getValue 的恒真断言');
+});
+
+test('R32 收信页模板 .sfield 字段数须精确为 4（防护栏阈值过松）', () => {
+    const src = read('src-tauri/src/templates/settings_pane_receive.html');
+    const count = (src.match(/class="sfield"/g) || []).length;
+    assert.equal(count, 4, '收信页须恰好 4 个 .sfield 字段（R32 起精确计数）');
+});
+
 test('R23 T2 第二组几何循环与 templates 块也须有 stale-DOM 守卫', () => {
     const src = read('e2e/specs/03-settings.spec.mjs');
     // 第二组 receive/sync 循环

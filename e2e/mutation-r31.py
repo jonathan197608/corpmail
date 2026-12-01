@@ -66,10 +66,8 @@ MUTATIONS = {
     )""",
         rust_test("r31_attachment_view_inlines_avif_and_rejects_non_whitelist_images"),
     ),
-    # P2：锚点自检鉴别力——把自检的 count!=1 判定改成恒真，
-    # 但只要源码里真有一个漂移锚点，自检仍应报错。这里改成「跳过检查」：
-    # 自检对当前健康源码无输出 → exit 0 → 测试通过 = ALIVE，说明该变异
-    # 不适合验证自检；改为把 R25 的 worker old 尾部删掉使 count=4。
+    # P2：锚点自检鉴别力——把 count!=1 判定改成恒假（if False），
+    # r31-anchor-selfcheck.test.mjs 静态断言该判定仍在，故变异后测试 FAIL = KILL。
     "anchor_selfcheck_blind": (
         "e2e/check-mutation-anchors.py",
         """            if count != 1:

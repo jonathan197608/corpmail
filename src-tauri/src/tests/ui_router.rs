@@ -443,6 +443,11 @@ fn list_rows_fragment_keeps_search_state() {
         "应通过 OOB 更新顶栏计数：{html}"
     );
     assert!(html.contains("共 2 封"), "OOB 片段应含总数文案");
+    // R32：必须与整页 mail_list.html 的计数 class 一致，否则样式漂移
+    assert!(
+        html.contains("class=\"sub\" id=\"mail-count\""),
+        "OOB 计数须带 class=sub 以命中 .topbar .sub：{html}"
+    );
     // 顶栏/搜索框/高级面板一律不出现（状态留在 DOM 里，不被覆盖）
     assert!(!html.contains("class=\"search\""), "不得回搜索框：{html}");
     assert!(!html.contains("id=\"adv-panel\""), "不得回高级面板：{html}");
@@ -6885,6 +6890,37 @@ fn side_frame_returns_bare_sidebar_fragment() {
     cleanup(&dir);
 }
 
+/// R32：侧栏刷新须在 contacts/settings 等非文件夹页保留高亮——
+/// data-folder 为真源，白名单不得吞成 inbox。
+#[test]
+fn r32_side_frame_keeps_non_folder_highlight() {
+    let (state, dir) = temp_state("r32-side-nonfolder");
+    state.set_batch(&[
+        (keys::ACCOUNT_PREFIX, "demo"),
+        (keys::DISPLAY_NAME, "张伟"),
+        (keys::ACCOUNT_DOMAIN, "@chinatelecom.cn"),
+    ]).unwrap();
+    for folder in ["settings", "contacts", "compose"] {
+        let frag = body(&route(
+            &state,
+            &assets(),
+            &req_q("GET", "/side/frame", &format!("folder={folder}"), b""),
+            &FakeTester { smtp_ok: true, imap_ok: true },
+        ));
+        assert!(
+            frag.contains(&format!("data-folder=\"{folder}\"")),
+            "data-folder 须回显 {folder}：{frag}"
+        );
+        let marker = match folder {
+            "settings" => r#"class="folder settings-entry on""#,
+            "contacts" => r#"class="folder on" href="/contacts""#,
+            _ => continue, // compose 无专属高亮链接，只验 data-folder
+        };
+        assert!(frag.contains(marker), "{folder} 高亮须保留：{frag}");
+    }
+    cleanup(&dir);
+}
+
 #[test]
 fn sync_pane_refetch_entry_hidden_until_range_changes() {
     // 需求：「重新拉取」仅在首次拉取范围有变化时显示——服务端下发已存范围
@@ -10253,8 +10289,9 @@ fn settings_account_tab_is_split_into_send_and_receive() {
         send.matches("class=\"sfield").count() >= 6,
         "发信页字段应全部为 .sfield 行"
     );
-    assert!(
-        recv.matches("class=\"sfield").count() >= 3,
+    // R32：精确钉死字段数（>=3 在模板实际 4 个时删一个仍全绿，护栏无鉴别力）
+    assert_eq!(
+        recv.matches("class=\"sfield").count(), 4,
         "收信页字段应全部为 .sfield 行"
     );
     assert!(send.contains("rows=\"3\""), "签名档默认 3 行");
@@ -11352,6 +11389,54 @@ fn p81_forward_detached_attachment_is_reported() {
     );
     let d = mail::get(&state, 2).unwrap();
     assert_eq!(d.attach_cnt, 1, "只复制 1 个可用附件");
+    cleanup(&dir);
+}
+
+/// R32 P1：不可用附件回撰写页确认时不得丢列表筛选/页码；白名单外参数不得透传。
+#[test]
+fn r32_unavailable_attachment_redirect_keeps_list_context() {
+    let (state, dir) = temp_state("r32-unavailable-ctx");
+    state.set_batch(&[(keys::ACCOUNT_PREFIX, "demo")]).unwrap();
+    state.with_conn(|c| {
+        c.execute(
+            "INSERT INTO emails(direction, folder, status, from_addr, to_addrs, subject,
+                                body_text, subject_tokens, body_tokens, unread, created_at, received_at)
+             VALUES ('in','inbox','received','a@189.cn','demo@chinatelecom.cn','带附件来件',
+                     '源正文','带 附件','源正文',1,1,1)",
+            [],
+        )
+        .unwrap();
+        c.execute_batch(
+            "INSERT INTO attachments(email_id, filename, mime, storage, data, detached, size_orig, size_gz, sha256)
+             VALUES (1, 'gone.txt', 'text/plain', 'file', NULL, 1, 100, 0, 'y');",
+        )
+        .unwrap();
+    });
+    let resp = route(
+        &state,
+        &assets(),
+        &req("POST", "/compose/send", &form(&[
+            ("forward_from", "1"),
+            ("to_addrs", "peer@x.cn"),
+            ("cc_addrs", ""),
+            ("subject", "Fwd: 带附件来件"),
+            ("body_text", "转给你"),
+            ("keep_ids", "[]"),
+            ("attach_paths", "[]"),
+            // 含白名单外 evil=1，必须在 form_list_query 被剔除
+            ("list_query", "folder=sent&q=%E5%90%88%E5%90%8C&page=3&evil=1"),
+        ])),
+        &FakeTester { smtp_ok: true, imap_ok: true },
+    );
+    let loc = resp.extra_headers.iter()
+        .find(|(k, _)| k == "HX-Redirect")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    assert!(loc.contains("/compose?") && loc.contains("error="), "仍须回撰写页提示：{loc}");
+    assert!(loc.contains("folder=sent"), "文件夹筛选须保留：{loc}");
+    assert!(loc.contains("q=%E5%90%88%E5%90%8C"), "搜索词须保留：{loc}");
+    assert!(loc.contains("page=3"), "页码须保留：{loc}");
+    assert!(!loc.contains("evil=1"), "白名单外参数不得透传：{loc}");
     cleanup(&dir);
 }
 

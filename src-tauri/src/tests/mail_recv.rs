@@ -1336,6 +1336,32 @@ fn r134_rfc2231_filename_star_wins_over_ascii_fallback() {
     assert_eq!(mail.attachments[0].filename, "明细.txt", "双写须优先扩展参数");
 }
 
+/// R32 P2：ASCII 回退名 + RFC2231 continuation 段并存时须还原中文名。
+/// mailparse 0.18 不合并段（普通 filename 在场），项目此前也无 continuation 解码。
+#[test]
+fn r32_rfc2231_continuation_wins_over_ascii_fallback() {
+    let raw = b"From: a@x.cn\r\nSubject: s\r\nContent-Type: application/octet-stream\r\n\
+                Content-Disposition: attachment; filename=\"report.pdf\"; \
+                filename*0*=utf-8''%E9%A1%B9%E7%9B%AE; \
+                filename*1*=%E6%8A%A5%E5%91%8A.pdf\r\n\r\nDATA";
+    let mail = parse_incoming(1, 1, false, Some(1), raw).unwrap();
+    assert_eq!(mail.attachments.len(), 1);
+    assert_eq!(mail.attachments[0].filename, "项目报告.pdf", "continuation 须优先于 ASCII 回退名");
+}
+
+/// R32 P2：UTF-8 字节被切断在两段之间，须先拼百分号串再一次解码。
+#[test]
+fn r32_rfc2231_continuation_split_multibyte_char() {
+    // 「项目」的 UTF-8 = E9 A1 B9 E7 9B AE；在 A1|B9 之间切断
+    let raw = b"From: a@x.cn\r\nSubject: s\r\nContent-Type: application/octet-stream\r\n\
+                Content-Disposition: attachment; filename=\"x.bin\"; \
+                filename*0*=utf-8''%E9%A1; \
+                filename*1*=%B9%E7%9B%AE.txt\r\n\r\nDATA";
+    let mail = parse_incoming(1, 2, false, Some(1), raw).unwrap();
+    assert_eq!(mail.attachments.len(), 1);
+    assert_eq!(mail.attachments[0].filename, "项目.txt", "跨段字节须先拼再解码");
+}
+
 /// 第十三轮 P1-2/P1-3：传输编码损坏时正文/附件不得静默消失。
 #[test]
 fn r132_broken_transfer_encoding_keeps_body_and_attachment() {

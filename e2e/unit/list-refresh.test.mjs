@@ -150,7 +150,9 @@ test('A11：mbxRefreshSide 的 htmx.ajax reject 有 toast 兜底（无 unhandled
             querySelector: (sel) =>
                 sel === 'aside.side .folder.on'
                     ? { getAttribute: () => '/list?folder=sent' }
-                    : sel === 'aside.side' ? {} : null,
+                    : sel === 'aside.side'
+                      ? { getAttribute: () => null } // R32：无 data-folder，回退 href 猜测
+                      : null,
             body: { addEventListener: () => {} },
         },
         htmx: {

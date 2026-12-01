@@ -1435,6 +1435,83 @@ fn decode_ext_param(raw_header: &[u8], key: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// R32 P2：RFC2231 continuation 文件名解码。
+/// 形态：`filename*0*=utf-8''%E9%A1%B9%E7%9B%AE; filename*1*=%E6%8A%A5%E5%91%8A.pdf`
+/// 或 `filename*0=xxx; filename*1=yyy`（后者无 charset/lang 前缀）。
+/// 关键：按段号升序**先把百分号串拼起来再一次解码**——中文字符的 UTF-8 字节
+/// 跨段切断时逐段解码会产出乱码。mailparse 0.18 在普通 `filename` 回退名在场时
+/// 不合并 continuation（其 lib.rs:1832-1838 单测明示），故自行从原始头解出并优先采用。
+fn decode_ext_param_continuation(raw_header: &[u8], key: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(raw_header);
+    let prefix = format!("{key}*");
+    let needle = prefix.to_ascii_lowercase();
+    let mut segs: Vec<(usize, String)> = Vec::new();
+    // 按分号切参数段；头部值不含分号（百分号串里分号编码为 %3B）
+    for part in text.split(';') {
+        let part = part.trim();
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        let name_lc = name.trim().to_ascii_lowercase();
+        let Some(rest) = name_lc.strip_prefix(&needle) else {
+            continue;
+        };
+        // rest = "<digits>" 或 "<digits>*"；纯数字段号，排除单一 filename*=
+        let digits = rest.strip_suffix('*').unwrap_or(rest);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(idx) = digits.parse::<usize>() else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').to_string();
+        segs.push((idx, value));
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    // 段号须连续从 0 起；重复段号取后者
+    segs.sort_by_key(|(i, _)| *i);
+    let mut dedup: Vec<(usize, String)> = Vec::new();
+    for (i, v) in segs {
+        if let Some(last) = dedup.last_mut()
+            && last.0 == i
+        {
+            last.1 = v;
+            continue;
+        }
+        dedup.push((i, v));
+    }
+    if dedup.first()?.0 != 0 || dedup.iter().enumerate().any(|(n, (i, _))| n != *i) {
+        return None;
+    }
+    // 首段可能带 charset'lang' 前缀；后续段只有值。拼成一条百分号串。
+    let mut charset = "UTF-8".to_string();
+    let mut encoded = String::new();
+    for (pos, (_, val)) in dedup.iter().enumerate() {
+        if pos == 0 && val.contains('\'') {
+            let mut q = val.splitn(3, '\'');
+            let cs = q.next().unwrap_or("").trim();
+            let _lang = q.next();
+            let v = q.next().unwrap_or("");
+            if !cs.is_empty() {
+                charset = cs.to_string();
+            }
+            encoded.push_str(v);
+        } else {
+            encoded.push_str(val);
+        }
+    }
+    if encoded.is_empty() {
+        return None;
+    }
+    let bytes = percent_decode(encoded.as_bytes());
+    let enc = encoding_rs::Encoding::for_label(charset.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    let (cow, _, _) = enc.decode(&bytes);
+    let name = cow.trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 fn percent_decode(input: &[u8]) -> Vec<u8> {
     let hex = |b: u8| -> Option<u8> {
         match b {
@@ -1486,8 +1563,14 @@ fn walk_attachments(mail: &mailparse::ParsedMail, out: &mut Vec<IncomingAttach>)
                 .map(|h| h.get_value_raw())
                 .unwrap_or_default()
         };
-        let filename = decode_ext_param(header_raw("Content-Disposition"), "filename")
-            .or_else(|| decode_ext_param(header_raw("Content-Type"), "name"))
+        let cd_raw = header_raw("Content-Disposition");
+        let ct_raw = header_raw("Content-Type");
+        // R32：continuation 段优先——mailparse 在 ASCII 回退名在场时不合并段，
+        // 单靠 decode_ext_param（只认 filename*=）会永久退化为 report.pdf 占位名。
+        let filename = decode_ext_param_continuation(cd_raw, "filename")
+            .or_else(|| decode_ext_param_continuation(ct_raw, "name"))
+            .or_else(|| decode_ext_param(cd_raw, "filename"))
+            .or_else(|| decode_ext_param(ct_raw, "name"))
             .or_else(|| cd.params.get("filename").cloned())
             .or_else(|| mail.ctype.params.get("name").cloned())
             .unwrap_or_else(|| "attachment".into());

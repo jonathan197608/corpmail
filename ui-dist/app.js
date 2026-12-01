@@ -1098,13 +1098,18 @@ function mbxSideBeforeSwap(evt) {
     if (seq > 0 && seq !== mbxSideRefreshSeq) d.shouldSwap = false;
 }
 function mbxRefreshSide() {
-    const on = document.querySelector('aside.side .folder.on');
-    let folder = 'inbox';
-    if (on) {
-        const m = /folder=([a-z]+)/.exec(on.getAttribute('href') || '');
-        if (m) folder = m[1];
-    }
     const side = document.querySelector('aside.side');
+    // R32：优先读侧栏渲染时写入的 data-folder——联系人/设置/撰写页的高亮链接
+    // 无 folder= 参数（href 猜会回落 inbox），必须以服务端 frame.folder 为准。
+    let folder = side ? side.getAttribute('data-folder') : null;
+    if (!folder) {
+        const on = document.querySelector('aside.side .folder.on');
+        if (on) {
+            const m = /folder=([a-z]+)/.exec(on.getAttribute('href') || '');
+            if (m) folder = m[1];
+        }
+    }
+    folder = folder || 'inbox';
     if (side) {
         if (!mbxSideSwapGuardBound && document.body && document.body.addEventListener) {
             document.body.addEventListener('htmx:beforeSwap', mbxSideBeforeSwap);

@@ -113,6 +113,7 @@ scripts/dev-macos.sh             # 构建 → 重签 → 启动
 ### 本地门禁（改动必须全绿）
 
 ```bash
+python3 e2e/check-mutation-anchors.py  # 先自检全部变异锚点唯一性（exit 1=锚点漂移须先修，不得算 KILL）
 cd src-tauri
 cargo clippy --all-targets --offline -- -D warnings
 cargo clippy --all-targets --offline --target x86_64-pc-windows-gnu -- -D warnings  # Windows 交叉目标（build-windows.sh 同款，不可与上式并行）

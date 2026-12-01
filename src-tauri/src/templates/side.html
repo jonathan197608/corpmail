@@ -2,7 +2,9 @@
    图标规范（2026-11-10）：导航图标统一用 icons.html 的内联 SVG（原 emoji
    在 Windows 125%/150% DPI 下发虚、宽度不一）；brand 用内联 SVG 信封。 #}
 {% import "icons.html" as ic %}
-<aside class="side">
+{# R32：data-folder 是侧栏刷新的唯一上下文真源——联系人/设置/撰写页的高亮链接
+   无 folder= 参数，JS 不得从 href 猜（会回落 inbox 丢高亮）。 #}
+<aside class="side" data-folder="{{ frame.folder }}">
     <div class="brand">
         <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">

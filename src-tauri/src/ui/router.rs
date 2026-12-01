@@ -948,7 +948,9 @@ fn list_rows(state: &AppState, req: &Req) -> Resp {
     let mut resp = render_html("mail_list_rows.html", &ctx);
     // 计数在行片段之外：用 OOB 一并换掉（htmx 会先摘出 OOB 元素再 swap 主片段）
     resp.body.extend_from_slice(
-        format!("<span id=\"mail-count\" hx-swap-oob=\"outerHTML\">共 {total} 封</span>")
+        // R32：必须与 mail_list.html:18 的 class="sub" 一致，否则 OOB 替换后
+        // 顶栏计数不再命中 .topbar .sub，字号/颜色/省略全部漂移。
+        format!("<span class=\"sub\" id=\"mail-count\" hx-swap-oob=\"outerHTML\">共 {total} 封</span>")
             .as_bytes(),
     );
     resp
@@ -2404,8 +2406,12 @@ fn side_frame(state: &AppState, req: &Req) -> Resp {
     if !state.configured() {
         return Resp::html(r#"<aside class="side"></aside>"#.into());
     }
+    // R32：白名单与整页 frame_ctx 的 folder 取值对齐——联系人/设置/撰写页
+    // 侧栏刷新必须回显原高亮，不能再吞成 inbox。
     let folder = match req.query_param("folder").as_deref() {
-        Some("sent") | Some("draft") | Some("inbox") => req.query_param("folder").unwrap(),
+        Some(f @ ("sent" | "draft" | "inbox" | "contacts" | "settings" | "compose")) => {
+            f.to_string()
+        }
         _ => "inbox".to_string(),
     };
     // side.html 经 include 共用，字段都挂在 frame.* 下——独立渲染须同名包一层
@@ -3093,6 +3099,7 @@ fn compose_send(state: &AppState, req: &Req) -> Resp {
                     return redirect_compose(
                         id,
                         &format!("已跳过 {unavailable} 个不可用附件（空文件或已被清理），请确认后再定时"),
+                        &ctx_qs,
                     );
                 }
                 let mut target = format!("/emails/{id}");
@@ -3107,6 +3114,7 @@ fn compose_send(state: &AppState, req: &Req) -> Resp {
                 return redirect_compose(
                     id,
                     &format!("已跳过 {unavailable} 个不可用附件（空文件或已被清理），请确认后再次发送"),
+                    &ctx_qs,
                 );
             }
             if converted > 0 {
@@ -3249,11 +3257,12 @@ fn email_resend(state: &AppState, req: &Req) -> Resp {
     }
 }
 
-fn redirect_compose(draft_id: i64, error: &str) -> Resp {
-    Resp::hx_redirect(&format!(
-        "/compose?draft_id={draft_id}&error={}",
-        urlencode(error)
-    ))
+/// R32 P1：不可用附件回撰写页确认时也必须带回列表筛选/页码——与同函数
+/// 其余分支（定时成功 / 正常成功 / 发送失败）同口径，ctx_qs 已由
+/// form_list_query 白名单重建，直接拼接即可。
+fn redirect_compose(draft_id: i64, error: &str, ctx_qs: &str) -> Resp {
+    let url = format!("/compose?draft_id={draft_id}&error={}", urlencode(error));
+    Resp::hx_redirect(&append_list_query(&url, ctx_qs))
 }
 
 /// 保存/发送失败回撰写页：除错误原因外，把**未落库的表单值**一并带回（R44）。

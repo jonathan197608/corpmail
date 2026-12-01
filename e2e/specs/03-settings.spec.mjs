@@ -342,12 +342,16 @@ describe('03 设置与收件状态', () => {
 
   it('E2b 同步间隔保存回显：改 5 分钟提交 → pane 回显 5', async () => {
     await goto('/settings/sync')
+    await waitPaneVisible()
     await $('input[name="sync_interval_min"]').setValue('5')
     await $('form button[type="submit"]').click()
-    await browser.waitUntil(
-      async () => (await $('input[name="sync_interval_min"]').getValue()) === '5',
-      { timeout: 15000, timeoutMsg: '保存后间隔未回显新值' },
-    )
+    // R32：setValue 后输入框已是 '5'，等 getValue()==='5' 首帧即真（fail-open）。
+    // 改为等服务端保存后返回的「已保存」标记——证明 POST + swap 真发生。
+    await waitText('#settings-pane .test-result.ok', '已保存', 15000)
+    // 二次从服务端读取，排除本地残留值。
+    await goto('/settings/sync')
+    await waitPaneVisible()
+    await expect($('input[name="sync_interval_min"]')).toHaveValue('5')
     await shot('设置-同步间隔已保存')
   })
 

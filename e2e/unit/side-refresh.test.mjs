@@ -14,10 +14,10 @@ const APP_JS = readFileSync(path.join(here, '../../ui-dist/app.js'), 'utf8');
 const START = '// --- R31 side refresh core START ---';
 const END = '// --- R31 side refresh core END ---';
 
-function harness({ ajax } = {}) {
+function harness({ ajax, dataFolder = null } = {}) {
     const calls = { urls: [], toasts: [] };
     const listeners = {};
-    const side = {};
+    const side = { getAttribute: (name) => (name === 'data-folder' ? dataFolder : null) };
     const ctx = vm.createContext({
         document: {
             querySelector: (sel) =>
@@ -94,6 +94,19 @@ test('R31：过期侧栏刷新的失败不再弹 toast', async () => {
     rejecters[0](new Error('stale'));
     await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
     assert.equal(h.calls.toasts.length, 1, '过期请求的失败不得覆盖正确提示');
+});
+
+test('R32：data-folder 优先于 href 猜测（设置/联系人页不丢高亮）', () => {
+    for (const folder of ['settings', 'contacts', 'compose']) {
+        const h = harness({ dataFolder: folder });
+        h.ctx.mbxRefreshSide();
+        assert.equal(h.calls.urls[0].url, `/side/frame?folder=${folder}`,
+            `${folder} 页须按 data-folder 刷新，不得回落 inbox`);
+    }
+    // 无 data-folder 时仍用 href 正则回退
+    const fallback = harness();
+    fallback.ctx.mbxRefreshSide();
+    assert.equal(fallback.calls.urls[0].url, '/side/frame?folder=sent', '无 data-folder 才用 href 回退');
 });
 
 test('R31：侧栏代次与列表代次互不影响', () => {
