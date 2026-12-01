@@ -573,6 +573,14 @@ body {
     cursor: pointer;
 }
 
+/* R29：.split-menu a/button 的 display:flex 会压过 UA 的 [hidden]:none。
+   #ba-select-all 靠 JS 设 hidden 控制显隐（未选中/检索态须隐藏），
+   不补这条规则会恒显示，检索态点它还会在后端被拒、操作静默失败。 */
+.topbar .split-menu a[hidden],
+.topbar .split-menu button[hidden] {
+    display: none;
+}
+
 .topbar .split-menu a:hover,
 .topbar .split-menu button:hover {
     background: var(--accent-soft);

@@ -932,6 +932,17 @@ fn r28_boot_page_served_before_state_ready() {
         !body.contains("app.state::<state::AppState>()"),
         "启动期分支不得直接 state()"
     );
+    // R29 P1：联合钉住「协议回调匹配的路径」与「窗口请求路径的后缀」一致。
+    // 只断言 boot_page()/URL 构造存在，改掉 "/__boot" 拼写仍全绿——首屏实际
+    // 返回 503，而 waitBoot() 负向断言（#boot 不存在即通过）瞬时放行。
+    assert!(
+        body.contains("boot_req.path == \"/__boot\""),
+        "协议回调必须匹配 /__boot（与窗口 __boot URL 同口径）"
+    );
+    assert!(
+        src.contains("format!(\"{APP_URL}__boot\")"),
+        "窗口 boot URL 后缀必须是 __boot（与回调路径同口径）"
+    );
 }
 
 #[test]
@@ -952,9 +963,20 @@ fn r28_window_shown_before_state_assembly_and_navigate() {
         .find("WebviewWindowBuilder::new(")
         .expect("主窗口必须先建");
     let closure = after.find("let bootstrap = move ||").expect("装配闭包");
+    // R29 P1：旧锚点 "window.navigate(url)" 是 e2e 同步分支
+    // "main_window.navigate(url)?" 的子串——删掉生产分支的 navigate 仍会命中同步
+    // 分支那一行而假绿。收窄到生产后台分支独有形态。
+    let prod_navigate = "if let Err(err) = window.navigate(url)";
     let navigate = after
-        .find("window.navigate(url)")
-        .expect("装配完成后必须跳转真实入口");
+        .find(prod_navigate)
+        .expect("生产后台分支装配完成后必须跳转真实入口");
+    let sync_navigate = after
+        .find("main_window.navigate(url)?")
+        .expect("e2e 同步分支入口");
+    assert!(
+        navigate < sync_navigate,
+        "生产 navigate 必须落在同步分支之前（后台线程分支在前）"
+    );
     assert!(
         boot_url < window && window < closure && closure < navigate,
         "必须是 boot URL → 建窗口 → 装配闭包 → navigate，实际 {boot_url}/{window}/{closure}/{navigate}"
@@ -971,6 +993,8 @@ fn r28_startup_stages_written_to_log_file() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
     )
     .expect("lib.rs 可读");
+    // R29 P2：剥注释再断言——注释里出现的调用形态曾让护栏假绿。
+    let src = rs_strip_line_comments(&src);
     assert!(
         src.contains("corpmail.startup.log"),
         "Windows GUI 无控制台，必须有启动诊断日志文件"
@@ -979,12 +1003,21 @@ fn r28_startup_stages_written_to_log_file() {
         src.contains("startup_log_reset(&anchor)"),
         "每次启动必须截断诊断日志，只留本次"
     );
-    let stages = src.matches("startup_log(anchor, started,").count()
-        + src.matches("startup_log(&anchor, started,").count();
-    assert!(
-        stages >= 6,
-        "关键阶段必须逐个打点，实际只有 {stages} 处"
-    );
+    // 逐阶段钉死关键打点（而非泛泛 count>=6）：删任一处打点都会让字面量消失。
+    // 用字符串字面量而非整条调用形态，兼容跨行写法（db opened 是多行调用）。
+    for stage in [
+        "setup: main window built (boot page)",
+        "bootstrap: config loaded",
+        "bootstrap: db opened, repairs done",
+        "bootstrap: unfrozen",
+        "bootstrap: workers spawned",
+        "bootstrap: app URL loaded",
+    ] {
+        assert!(
+            src.contains(&format!("\"{stage}\"")),
+            "启动阶段打点缺失：{stage}"
+        );
+    }
 }
 
 #[test]
@@ -1109,4 +1142,86 @@ fn r25_startup_loads_config_once_and_threads_it_through() {
         conf_load < resolve && resolve < open,
         "顺序必须是 加载配置 → 解析目录 → 开库：{body}"
     );
+}
+
+#[test]
+fn r29_bootstrap_thread_catches_panic() {
+    // R29 P1：bootstrap 承载整条初始化链，必须在线程入口 catch_unwind。
+    // 旧实现只 match Result——panic 时线程静默死亡、窗口永驻 boot 页、无弹窗。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    let src = rs_strip_line_comments(&src);
+    let spawn = src
+        .find(".name(\"corpmail-bootstrap\".into())")
+        .expect("bootstrap 后台线程存在");
+    let body = &src[spawn..];
+    let end = body
+        .find(".map_err(|e| format!(\"启动线程创建失败：{e}\"))?")
+        .expect("spawn 结束");
+    let body = &body[..end];
+    assert!(
+        body.contains("catch_unwind(") && body.contains("AssertUnwindSafe(bootstrap)"),
+        "bootstrap 必须包 catch_unwind + AssertUnwindSafe：{body}"
+    );
+    assert!(
+        body.contains("Ok(Ok(()))")
+            && body.contains("Ok(Err(err))")
+            && body.contains("Err(payload)"),
+        "三分支 Ok(Ok)/Ok(Err)/Err(panic) 必须齐全：{body}"
+    );
+}
+
+#[test]
+fn r29_startup_fatal_shows_dialog_only_once() {
+    // R29 P1：闭包内只返回纯 Err，弹框统一由后台线程失败出口做一次。
+    // R28 双弹框——闭包内 startup_fatal + 后台 Err 分支再弹一次。
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+    )
+    .expect("lib.rs 可读");
+    let src = rs_strip_line_comments(&src);
+    let closure = src
+        .find("let bootstrap = move ||")
+        .expect("bootstrap 闭包存在");
+    let closure_end = src[closure..]
+        .find("\n        };")
+        .expect("闭包结束")
+        + closure;
+    let body = &src[closure..closure_end];
+    assert!(
+        !body.contains("startup_fatal("),
+        "装配闭包内不得弹框（只返回纯 Err）：{body}"
+    );
+    // 剥注释后 startup_fatal 恰好 3 处调用：装配失败 / navigate 失败 / 窗口缺失。
+    // 用「调用总数 - 定义处」计数，兼容跨行写法。
+    let calls = src.matches("startup_fatal(").count()
+        - src.matches("fn startup_fatal(").count();
+    assert_eq!(
+        calls,
+        3,
+        "弹框只在后台失败出口（装配失败/navigate 失败/窗口缺失），共 3 处"
+    );
+}
+
+#[test]
+fn r29_split_menu_hidden_link_is_really_hidden() {
+    // R29 P1：.split-menu a 的 display:flex 压过 UA [hidden]:none，
+    // #ba-select-all 靠 JS 设 hidden 显隐——不补规则会恒显示，检索态点它静默失败。
+    let css = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri 父目录")
+            .join("ui-dist/app.css"),
+    )
+    .expect("app.css 可读");
+    assert!(
+        css.contains(".topbar .split-menu a[hidden]")
+            && css.contains(".topbar .split-menu button[hidden]"),
+        "split-menu 内 a/button 的 [hidden] 必须显式 display:none"
+    );
+    let rule = css.find(".topbar .split-menu a[hidden]").unwrap();
+    let block = &css[rule..rule + 90];
+    assert!(block.contains("display: none"), "[hidden] 规则必须设 display:none");
 }

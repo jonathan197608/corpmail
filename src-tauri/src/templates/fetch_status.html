@@ -1,10 +1,11 @@
 {# 收件状态片段（侧栏 #fetch-status 容器 outerHTML 自替换；M4 §6.2）。
    轮询节奏：收取中 every 2s（进度反馈）；空闲 every 10s——
    空闲态若无轮询，后台定时收取完成时 just_finished 无人消费，
-   HX-Refresh 永不触发，前端表现为"后台收到新邮件但界面不更新"。
+   HX-Trigger 永不触发，前端表现为"后台收到新邮件但界面不更新"。
    data-running：app.js 据此禁用「收取新邮件」按钮。
-   更新逻辑（简化后单一通道）：收取中只更新本片段文字；完成时由服务端
-   一次性下发 HX-Refresh 整页刷新（不再有 app.js 双通道看门狗）。 #}
+   更新逻辑（单一通道）：收取中只更新本片段文字；完成时服务端在本次
+   消费片段里下发 HX-Trigger: mbx:fetchDone，app.js 收到后按当前页面做
+   局部刷新（不再下发 HX-Refresh / location.reload，也不再有双通道看门狗）。 #}
 {% import "icons.html" as ic %}
 <div id="fetch-status" class="fetch-status fetch-status-side" data-running="{{ 'true' if running else 'false' }}"
     {% if running %} hx-get="/emails/fetch/status" hx-trigger="every 2s" hx-swap="outerHTML"

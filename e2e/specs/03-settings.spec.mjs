@@ -108,6 +108,11 @@ describe('03 设置与收件状态', () => {
 
   it('E3 连接测试按钮：SMTP/IMAP 双通道打真 mock 显示结果', async () => {
     await goto('/settings/send')
+    // R29：goto() 只调 waitBoot()（#boot 不存在即通过），ui:// 导航返回时首帧
+    // 可能是上一页残留 DOM——点到未挂载/未接 htmx 的旧按钮，请求根本不发，
+    // #smtp-result 30s 空超时。先等目标 pane 真正挂载，消除确定性竞态。
+    await waitPaneVisible()
+    expect(await $('#settings-pane').getText()).toContain('发信（SMTP）')
     const smtpBtn = await $('button[hx-post="/settings/account/test-smtp"]')
     await smtpBtn.click()
     await browser.waitUntil(

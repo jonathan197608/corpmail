@@ -526,9 +526,9 @@ struct FetchStatusCtx {
     /// 条件：running、有进度计时、且预估剩余 > 1 分钟——秒级完成不
     /// 打扰，短估跳变也不值得展示（需求：预估超过 1 分钟才显示）
     eta_label: String,
-    /// 刚完成（片段根节点 data-just-finished 标记）：app.js 原生 fetch
-    /// 看门狗据此兜底整页刷新——htmx 轮询链的触发器依赖元素换出后重建，
-    /// 任一环节断裂即永不刷新；标记同时随 HX-Refresh 头下发，双通道任一生效
+    /// 刚完成（后端一次性状态，消费后清除）：驱动两处——显示名推断
+    /// （fetch_status() 内）与本片段消费时的 HX-Trigger: mbx:fetchDone。
+    /// 不再用 data-just-finished / HX-Refresh（整页 reload 不稳定且丢草稿）。
     just_finished: bool,
     /// 当前同步阶段（sent=发件箱 / inbox=收件箱 / 空）
     phase: String,
@@ -2277,7 +2277,7 @@ fn fetch_start(state: &AppState) -> Resp {
 }
 
 /// 收件状态片段（GET /emails/fetch/status 轮询）：进行中每 2s 自轮询；
-/// 刚完成时消费标记并回 HX-Refresh 整页刷新（列表/计数全新）
+/// 刚完成时消费标记并回 HX-Trigger: mbx:fetchDone，app.js 按当前页面局部刷新。
 /// 收件剩余时间预估（需求：预估超过 1 分钟才显示）。
 ///
 /// 口径：首个进度上报起表（progress_started_at），按已入库增量 / 实际耗时

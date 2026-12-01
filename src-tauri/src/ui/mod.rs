@@ -32,7 +32,7 @@ pub const CSP_POLICY: &str = "default-src 'self'; script-src 'self'; style-src '
 /// 平台无关路由结果 → 协议层 HTTP 响应
 pub fn to_http_response(resp: Resp) -> Response<Cow<'static, [u8]>> {
     let mut builder = Response::builder()
-        .status(StatusCode::from_u16(resp.status).expect("状态码取值 200/404/500，恒合法"))
+        .status(StatusCode::from_u16(resp.status).expect("状态码恒在 100–599 合法区间"))
         .header(header::CONTENT_TYPE, resp.content_type.as_str())
         .header(header::CACHE_CONTROL, resp.cache_control);
     // HTML（整页与 htmx 片段）一律带 CSP：片段虽不新建文档，但同源策略

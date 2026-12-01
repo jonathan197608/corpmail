@@ -22,25 +22,20 @@ MUTATIONS = {
     "workers_before_unfreeze": (
         "src-tauri/src/lib.rs",
         """            app.state::<state::AppState>().finish_bootstrap();
+            startup_log(anchor, started, "bootstrap: unfrozen");
 
             // M4 收件调度 + M5 清理器 + M4-2 定时发送调度：常驻线程
             // （每轮重读设置，改参数即时生效）。
-            // R27：必须在 finish_bootstrap 之后启动。旧实现在窗口创建前就 spawn，
-            // 首收 2s 定时器会在大库一次性修复期间撞上启动冻结，把「数据迁移
-            // 进行中，暂不收取邮件」写进 fetch_error；用户进应用后看到与当前
-            // 状态矛盾的假报错和重试按钮。解冻后再起线程从根上消除该竞态。
-            spawn_fetch_scheduler(app.app_handle().clone());
-            spawn_clean_scheduler(app.app_handle().clone());
-            spawn_send_scheduler(app.app_handle().clone());
+            spawn_fetch_scheduler(app.clone());
+            spawn_clean_scheduler(app.clone());
+            spawn_send_scheduler(app.clone());
             // 已读回写 worker：合并窗口 + 单次连接批量 STORE（替代每封一次登录）
-            spawn_seen_worker(app.app_handle().clone());
-            Ok(())""",
-        """            spawn_fetch_scheduler(app.app_handle().clone());
-            spawn_clean_scheduler(app.app_handle().clone());
-            spawn_send_scheduler(app.app_handle().clone());
-            spawn_seen_worker(app.app_handle().clone());
-            app.state::<state::AppState>().finish_bootstrap();
-            Ok(())""",
+            spawn_seen_worker(app.clone());""",
+        """            spawn_fetch_scheduler(app.clone());
+            spawn_clean_scheduler(app.clone());
+            spawn_send_scheduler(app.clone());
+            spawn_seen_worker(app.clone());
+            app.state::<state::AppState>().finish_bootstrap();""",
         ("src-tauri", [CARGO, "test", "--lib", "--offline",
                        "r27_background_workers_start_after_bootstrap_unfreeze",
                        "--", "--test-threads=1"]),

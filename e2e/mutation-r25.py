@@ -32,12 +32,15 @@ MUTATIONS = {
     ),
     "startup_double_load": (
         "src-tauri/src/lib.rs",
-        """            let (conf_map, recovered_from_broken) = match conf::load_with_status(&anchor) {
+        """            let (conf_map, recovered_from_broken) = match conf::load_with_status(anchor) {
                 Ok(v) => v,
-                Err(e) => return Err(startup_fatal(app, &e)),
+                // R29：闭包内只返回纯 Err，弹框统一由调用方（后台线程 / e2e 同步分支）
+                // 做一次。R28 曾在此直接 startup_fatal，后台 Err 分支又弹一次，同一
+                // 错误连出两个原生对话框，用户要点两次「确定」才退出。
+                Err(e) => return Err(e.into()),
             };""",
-        """            let (conf_map, recovered_from_broken) = (crate::conf::load(&anchor).unwrap_or_default(), false);
-            let _ = &conf_map;""",
+        """            let conf_map = crate::conf::load(anchor).unwrap_or_default();
+            let recovered_from_broken = false;""",
         ("src-tauri", [CARGO, "test", "--lib", "--offline",
                        "r25_startup_loads_config_once_and_threads_it_through", "--", "--test-threads=1"]),
     ),

@@ -208,7 +208,10 @@ pub fn run() {
             // recovered 标记，两条启动路径复用同一份。
             let (conf_map, recovered_from_broken) = match conf::load_with_status(anchor) {
                 Ok(v) => v,
-                Err(e) => return Err(startup_fatal(app, &e)),
+                // R29：闭包内只返回纯 Err，弹框统一由调用方（后台线程 / e2e 同步分支）
+                // 做一次。R28 曾在此直接 startup_fatal，后台 Err 分支又弹一次，同一
+                // 错误连出两个原生对话框，用户要点两次「确定」才退出。
+                Err(e) => return Err(e.into()),
             };
             startup_log(anchor, started, "bootstrap: config loaded");
             let data_dir =
@@ -246,14 +249,13 @@ pub fn run() {
                         }
                         // 回退仍失败：错误信息里同时保留两条原因，便于定位
                         Err(err2) => {
-                            return Err(startup_fatal(
-                                app,
-                                &format!("{err}\n\n回退默认目录同样失败：{err2}"),
-                            ));
+                            return Err(
+                                format!("{err}\n\n回退默认目录同样失败：{err2}").into()
+                            );
                         }
                     }
                 }
-                Err(err) => return Err(startup_fatal(app, &err)),
+                Err(err) => return Err(err.into()),
             };
             startup_log(
                 anchor,
@@ -402,26 +404,49 @@ pub fn run() {
             // 生产（及显式后台开关）：装配在后台线程跑，窗口已先显示 boot 页。
             std::thread::Builder::new()
                 .name("corpmail-bootstrap".into())
-                .spawn(move || match bootstrap() {
-                    Ok(()) => {
-                        if let Some(window) = thread_handle.get_webview_window("main") {
-                            let url: tauri::Url = APP_URL.parse().expect("入口 URL 恒合法");
-                            if let Err(err) = window.navigate(url) {
-                                startup_log(
-                                    &anchor,
-                                    started,
-                                    &format!("bootstrap: navigate failed: {err}"),
-                                );
-                            } else {
-                                startup_log(&anchor, started, "bootstrap: app URL loaded");
-                            }
-                        } else {
-                            startup_log(&anchor, started, "bootstrap: main window missing");
-                        }
-                    }
-                    Err(err) => {
+                .spawn(move || {
+                    // R29 P1：bootstrap 承载整条初始化链，必须按 R24 worker 同口径兜
+                    // panic——match 只能接 Result，接不住 unwind。任一第三方库内部
+                    // panic 而没兜住，线程静默死亡、窗口永驻 boot 页、进程存活无弹窗，
+                    // 正是用户报「进程在、窗口不来」的最坏失败模式。
+                    let outcome = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(bootstrap),
+                    );
+                    let failure = match outcome {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(format!("{err}")),
+                        Err(payload) => Some(format!(
+                            "启动线程异常中止（{}）",
+                            panic_text(payload.as_ref())
+                        )),
+                    };
+                    if let Some(err) = failure {
                         startup_log(&anchor, started, &format!("bootstrap: fatal {err}"));
-                        startup_fatal(&thread_handle, &err.to_string());
+                        startup_fatal(&thread_handle, &err);
+                        thread_handle.exit(1);
+                        return;
+                    }
+                    // 装配成功才 navigate；navigate 失败 / 主窗口缺失也必须落同一个
+                    // 致命出口——否则窗口停在 boot 页、进程存活、用户无任何提示。
+                    if let Some(window) = thread_handle.get_webview_window("main") {
+                        let url: tauri::Url = APP_URL.parse().expect("入口 URL 恒合法");
+                        if let Err(err) = window.navigate(url) {
+                            startup_log(
+                                &anchor,
+                                started,
+                                &format!("bootstrap: navigate failed: {err}"),
+                            );
+                            startup_fatal(
+                                &thread_handle,
+                                &format!("主窗口无法加载应用界面：{err}"),
+                            );
+                            thread_handle.exit(1);
+                            return;
+                        }
+                        startup_log(&anchor, started, "bootstrap: app URL loaded");
+                    } else {
+                        startup_log(&anchor, started, "bootstrap: main window missing");
+                        startup_fatal(&thread_handle, "主窗口不存在，无法加载应用界面");
                         thread_handle.exit(1);
                     }
                 })
@@ -531,10 +556,11 @@ fn startup_log(anchor: &std::path::Path, started: std::time::Instant, stage: &st
     }
 }
 
-/// 启动致命错误：原生对话框告知用户（GUI 子系统无控制台，stderr 无人可见），
-/// 并把原因交回装配闭包由调用方统一终止。R28 起装配可能在后台线程执行，
-/// 因此参数收敛为 `AppHandle`（`DialogExt` 对任意 `Manager` 实现）。
-fn startup_fatal(app: &tauri::AppHandle, detail: &str) -> Box<dyn std::error::Error> {
+/// 启动致命错误：原生对话框告知用户（GUI 子系统无控制台，stderr 无人可见）。
+/// R28 起装配可能在后台线程执行，参数收敛为 `AppHandle`（`DialogExt` 对任意
+/// `Manager` 实现）；R29 起本函数只负责弹框，返回 `()`——装配闭包返回纯 Err，
+/// 由调用方（后台线程 / e2e 同步分支）统一决定如何终止，避免双弹框。
+fn startup_fatal(app: &tauri::AppHandle, detail: &str) {
     use tauri_plugin_dialog::DialogExt;
     app.dialog()
         .message(format!(
@@ -544,7 +570,6 @@ fn startup_fatal(app: &tauri::AppHandle, detail: &str) -> Box<dyn std::error::Er
         ))
         .title("CorpMail 启动失败")
         .blocking_show();
-    detail.to_string().into()
 }
 
 /// 常驻线程停止信号（审计 R62）：退出流程一开始置位，各线程在检查点收手——
