@@ -3,6 +3,7 @@ import {
   goto,
   shot,
   waitBoot,
+  waitPaneVisible,
   waitText,
   confirmModalText,
   acceptConfirm,
@@ -41,6 +42,7 @@ describe('06 联系人与模板', () => {
   it('F3a 联系人搜索：按姓名过滤到 1 行', async () => {
     await goto('/contacts')
     await waitBoot()
+    await waitText('h1', '联系人')
     await $('#contacts-search input[name="q"]').setValue('李娜')
     // 同 02：合成 Enter 不触发隐式表单提交，用 requestSubmit
     await browser.execute(() => document.getElementById('contacts-search').requestSubmit())
@@ -49,13 +51,18 @@ describe('06 联系人与模板', () => {
       { timeoutMsg: '联系人搜索未提交' },
     )
     await waitBoot()
-    expect((await $$('.contact-row')).length).toBe(1)
+    await waitRows('.contact-row')
+    await browser.waitUntil(
+      async () => (await $$('.contact-row')).length === 1,
+      { timeoutMsg: '联系人搜索结果未收敛到 1 行（可能读到旧 DOM）' },
+    )
     await shot('联系人-搜索过滤')
   })
 
   it('F3b 新增联系人 → 列表出现；删除 → 消失', async () => {
     await goto('/contacts')
     await waitBoot()
+    await waitText('h1', '联系人')
     await $('form.ct-form input[name="addr"]').setValue('partner@example.com')
     await $('form.ct-form input[name="name"]').setValue('外部伙伴')
     await $('form.ct-form button[type="submit"]').click()
@@ -95,6 +102,8 @@ describe('06 联系人与模板', () => {
   it('F5a 模板新增：保存后列表出现', async () => {
     await goto('/settings/templates')
     await waitBoot()
+    await waitPaneVisible()
+    await waitText('#settings-pane', '邮件模板')
     const before = await countTemplates(TPL_NAME)
     // 新增表单是 pane 里的 .tpl-form（列表项的编辑表单在 details 内，不带
     // .tpl-form 类），按类定位避免与前序 spec 留下的模板混淆
@@ -112,6 +121,7 @@ describe('06 联系人与模板', () => {
   it('F5b 撰写页模板下拉包含新模板', async () => {
     await goto('/compose')
     await waitBoot()
+    await waitText('h1', '撰写新邮件')
     // option 文本用 execute 读：WKWebView 下 option.getText 不可靠（同 05 D1）
     const texts = await browser.execute(() =>
       [...document.querySelectorAll('#tpl-select option')].map((o) => o.textContent.trim()),
@@ -123,6 +133,8 @@ describe('06 联系人与模板', () => {
   it('F5c 模板删除：确认模态后列表中消失', async () => {
     await goto('/settings/templates')
     await waitBoot()
+    await waitPaneVisible()
+    await waitText('#settings-pane', '邮件模板')
     const before = await countTemplates(TPL_NAME)
     expect(before).toBeGreaterThanOrEqual(1)
     // 删除按钮在 .tpl-head 里（与 details > form 平级，不在编辑表单内），
@@ -151,6 +163,7 @@ describe('06 联系人与模板', () => {
   it('F6 联系人分页与排序：sort 下拉回显 + per=1 翻页', async () => {
     await goto('/contacts')
     await waitBoot()
+    await waitText('h1', '联系人')
     // 排序下拉默认「最近联系」；选项文案与邮件列表对齐
     const opts = await browser.execute(() =>
       [...document.querySelectorAll('.per-form select[name="sort"] option')].map(
@@ -171,6 +184,7 @@ describe('06 联系人与模板', () => {
 
     await goto('/contacts?per=1')
     await waitBoot()
+    await waitText('h1', '联系人')
     await waitRows('.contact-row') // T4：切分页后行真正挂载再断
     expect((await $$('.contact-row')).length).toBe(1)
     // 用地址标识行，不用姓名：采集不到 display name 的联系人统一显示「（未命名）」
@@ -184,6 +198,7 @@ describe('06 联系人与模板', () => {
       { timeoutMsg: '联系人翻页未发生' },
     )
     await waitBoot()
+    await waitRows('.contact-row')
     expect((await $$('.contact-row')).length).toBe(1)
     const secondAddr = (await (await $$('.contact-row'))[0].$('.ct-addr').getText()).trim()
     expect(secondAddr).not.toBe(firstAddr)
@@ -192,12 +207,15 @@ describe('06 联系人与模板', () => {
     // per 与邮件列表共用 settings 的 PAGE_SIZE：恢复默认，避免污染后续行数断言
     await goto('/contacts?per=10')
     await waitBoot()
+    await waitText('h1', '联系人')
   })
 
   it('F7 模板富文本：升级 → HTML 源码写入 → 保存后列表出现，再删除', async () => {
     const RICH = 'E2E 富文本模板'
     await goto('/settings/templates')
     await waitBoot()
+    await waitPaneVisible()
+    await waitText('#settings-pane', '邮件模板')
     const before = await countTemplates(RICH)
 
     await $('.tpl-form input[name="name"]').setValue(RICH)
@@ -232,6 +250,7 @@ describe('06 联系人与模板', () => {
     // 撰写页下拉应包含它（html 模板也在列表里）
     await goto('/compose')
     await waitBoot()
+    await waitText('h1', '撰写新邮件')
     const texts = await browser.execute(() =>
       [...document.querySelectorAll('#tpl-select option')].map((o) =>
         o.textContent.trim(),
@@ -242,6 +261,8 @@ describe('06 联系人与模板', () => {
     // 清理：删除该模板（顺带再走一次确认模态）
     await goto('/settings/templates')
     await waitBoot()
+    await waitPaneVisible()
+    await waitText('#settings-pane', '邮件模板')
     const items = await $$('.tpl-item')
     for (const it of items) {
       if ((await (await it.$('.tpl-title')).getText()).trim() === RICH) {

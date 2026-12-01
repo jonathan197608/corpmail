@@ -5,6 +5,64 @@ use super::*;
 use crate::secrets::GetResult;
 use std::collections::HashMap;
 
+#[test]
+fn r30_status_actions_keep_list_context() {
+    let q = "folder=inbox&q=%E6%8A%A5%E5%91%8A&page=3";
+    assert_eq!(
+        undo_send_redirect(7, false, q),
+        format!("/compose?draft_id=7&undone=1&{q}")
+    );
+    assert_eq!(
+        undo_send_redirect(7, true, q),
+        format!("/compose?draft_id=7&undone=1&sched_canceled=1&{q}")
+    );
+    assert_eq!(resend_redirect(7, q), format!("/compose?draft_id=7&{q}"));
+    assert_eq!(
+        undo_send_redirect(7, false, ""),
+        "/compose?draft_id=7&undone=1",
+        "无列表上下文时 URL 须与旧行为一致"
+    );
+    assert_eq!(resend_redirect(7, ""), "/compose?draft_id=7");
+    let err = status_error_redirect(7, "仅发送失败的邮件可重发", q);
+    assert!(err.starts_with("/emails/7?error="), "{err}");
+    assert!(err.ends_with(q), "错误回跳也不得丢筛选：{err}");
+
+    // 无查询串的入口不得凭空塞 folder，否则默认跳转 URL 被改（门禁实测回归）
+    let bare = req("POST", "/emails/7/resend", b"");
+    assert_eq!(list_query_of_optional(&bare, "sent"), "");
+    let non_list = req_q("POST", "/emails/7/undo-send", "cancel_only=1", b"");
+    assert_eq!(
+        list_query_of_optional(&non_list, "draft"),
+        "",
+        "cancel_only 等非列表参数不得凭空生成 folder"
+    );
+    let with_q = req_q("POST", "/emails/7/resend", "folder=inbox&q=x&page=3", b"");
+    assert_eq!(
+        list_query_of_optional(&with_q, "sent"),
+        "folder=inbox&q=x&page=3"
+    );
+}
+
+#[test]
+fn r30_status_template_actions_carry_list_query() {
+    // 运行时读取：include_str! 在变异恢复后可能仍返回旧内容。
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/templates/email_status.html");
+    let src = std::fs::read_to_string(path).expect("读取 email_status.html");
+    for marker in [
+        "hx-get=\"/emails/",
+        "/undo-send",
+        "/undo-send?cancel_only=1",
+        "/resend",
+    ] {
+        let at = src.find(marker).unwrap_or_else(|| panic!("缺少 {marker}"));
+        let line = src[at..].lines().next().unwrap();
+        assert!(
+            line.contains("list_query"),
+            "{marker} 必须携带列表上下文：{line}"
+        );
+    }
+}
+
 /// 假资源表（路径 → (MIME, 内容)）
 struct MapAssets(HashMap<&'static str, (&'static str, &'static str)>);
 

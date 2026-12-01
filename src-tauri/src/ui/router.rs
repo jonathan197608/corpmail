@@ -355,6 +355,9 @@ struct EmailCtx {
     /// 同一列表上下文的查询串（不含 `?`）：回复/转发/删除操作携带，
     /// 使撰写页返回与删除回跳同样保持原过滤与翻页
     list_query: String,
+    /// R30：状态区专用——无真实列表筛选/页码上下文时为空，避免给撤销/重发
+    /// 按钮凭空塞 `folder=…`（与 StatusCtx 独立轮询路径同口径）
+    status_list_query: String,
     /// 发件人是否外部（详情页发件人旁「外部」标记）
     from_external: bool,
     /// 收件人/抄送/密送按地址拆开，外部地址逐个标注
@@ -1222,6 +1225,7 @@ fn email_detail_page(state: &AppState, req: &Req) -> Option<Resp> {
     let bcc_chips = addr_chips(&email.bcc_addrs, &domain);
     let back_href = detail_back_href(req, &folder);
     let list_query = list_query_of(req, &folder);
+    let status_list_query = list_query_of_optional(req, &folder);
     let export_name = mail::eml::suggested_filename(&email.subject, email.id);
     let export_md_name = mail::md::suggested_filename(&email.subject, email.id);
     // 会话入口（入口下沉，2026-11-11）：组内往来件数，>1 才在详情页显示
@@ -1245,6 +1249,7 @@ fn email_detail_page(state: &AppState, req: &Req) -> Option<Resp> {
             email,
             back_href,
             list_query,
+            status_list_query,
             from_external,
             to_chips,
             cc_chips,
@@ -1372,6 +1377,38 @@ fn email_delete(state: &AppState, req: &Req) -> Resp {
     }
 }
 
+/// R30：把还原后的列表上下文（已由 rebuild_list_query 白名单过滤/编码）追加到
+/// 跳转 URL。所有 base 均带 `?`，故恒用 `&` 拼接；空串保持原 URL 不变。
+fn append_list_query(url: &str, list_query: &str) -> String {
+    if list_query.is_empty() {
+        url.to_string()
+    } else {
+        format!("{url}&{list_query}")
+    }
+}
+
+/// 撤销/取消定时成功回撰写页；失败回详情页，两者都保留列表筛选与页码。
+fn undo_send_redirect(id: i64, cancel_only: bool, list_query: &str) -> String {
+    let mut url = format!("/compose?draft_id={id}&undone=1");
+    if cancel_only {
+        url.push_str("&sched_canceled=1");
+    }
+    append_list_query(&url, list_query)
+}
+
+/// 重发成功回撰写页；与撤销同口径保留列表上下文。
+fn resend_redirect(id: i64, list_query: &str) -> String {
+    append_list_query(&format!("/compose?draft_id={id}"), list_query)
+}
+
+/// 状态不符/写失败回详情页并带错误文案；同样不得丢用户来时的列表上下文。
+fn status_error_redirect(id: i64, msg: &str, list_query: &str) -> String {
+    append_list_query(
+        &format!("/emails/{id}?error={}", urlencode(msg)),
+        list_query,
+    )
+}
+
 /// 撤销发送（POST /emails/{id}/undo-send，A1）：只在撤销窗口内有效
 /// （status=draft 且 scheduled_at 未到点）。成功回撰写页继续编辑；
 /// 窗口已过（已入队/已发出）回详情页提示，不误改发送状态。
@@ -1379,19 +1416,15 @@ fn email_undo_send(state: &AppState, req: &Req) -> Resp {
     let Some(id) = path_id(&req.path, "/emails/") else {
         return Resp::not_found();
     };
+    let list_query = list_query_of_optional(req, "draft");
+    let cancel_only = req.query_param("cancel_only").as_deref() == Some("1");
     match mail::cancel_scheduled_send(state, id) {
-        Ok(true) => {
-            let suffix = if req.query_param("cancel_only").as_deref() == Some("1") {
-                "&sched_canceled=1"
-            } else {
-                ""
-            };
-            Resp::hx_redirect(&format!("/compose?draft_id={id}&undone=1{suffix}"))
-        }
-        Ok(false) => {
-            let msg = urlencode("发送已开始，撤销窗口已过（可在发件箱确认）");
-            Resp::hx_redirect(&format!("/emails/{id}?error={msg}"))
-        }
+        Ok(true) => Resp::hx_redirect(&undo_send_redirect(id, cancel_only, &list_query)),
+        Ok(false) => Resp::hx_redirect(&status_error_redirect(
+            id,
+            "发送已开始，撤销窗口已过（可在发件箱确认）",
+            &list_query,
+        )),
         // 第十轮 P1-1：写失败不能伪装成「窗口已过」——邮件仍会在到点时被投递
         Err(err) => {
             eprintln!("[undo-send] 撤销失败：{err}");
@@ -3163,8 +3196,17 @@ fn email_status_bar(state: &AppState, req: &Req) -> Resp {
     if !state.configured() {
         return Resp::text(400, "尚未完成账号配置");
     }
+    // R30：轮询 URL 也带列表上下文，保证状态从 queued 变成 failed/draft 后
+    // 新渲染出的撤销/重发按钮仍能把筛选与页码带回撰写页。
+    let list_query = list_query_of_optional(req, "inbox");
     match mail::get(state, id) {
-        Some(email) => render_html("email_status.html", &StatusCtx { email }),
+        Some(email) => render_html(
+            "email_status.html",
+            &StatusCtx {
+                email,
+                status_list_query: list_query,
+            },
+        ),
         // R16 P2：邮件被删除时旧实现返回 404 text——htmx 不 swap 4xx，带
         // `hx-trigger="every 2s"` 的状态区永远留在 DOM 无限轮询，每次 404
         // 触发 responseError → 每 2 秒一条错误 toast。改为返回 200 的终态
@@ -3182,6 +3224,8 @@ fn email_status_bar(state: &AppState, req: &Req) -> Resp {
 #[derive(Serialize)]
 struct StatusCtx {
     email: mail::EmailDetail,
+    /// 来源列表的筛选/排序/分页（不含 `?`）；撤销/重发按钮回写时使用
+    status_list_query: String,
 }
 
 /// 重发入口（POST /emails/{id}/resend §9）：failed → draft 回撰写页编辑后重发
@@ -3189,19 +3233,22 @@ fn email_resend(state: &AppState, req: &Req) -> Resp {
     let Some(id) = path_id(&req.path, "/emails/") else {
         return Resp::not_found();
     };
+    let list_query = list_query_of_optional(req, "sent");
     match mail::reopen_failed(state, id) {
-        Ok(true) => Resp::hx_redirect(&format!("/compose?draft_id={id}")),
-        Ok(false) => Resp::hx_redirect(&format!(
-            "/emails/{id}?error={}",
-            urlencode("仅发送失败的邮件可重发")
+        Ok(true) => Resp::hx_redirect(&resend_redirect(id, &list_query)),
+        Ok(false) => Resp::hx_redirect(&status_error_redirect(
+            id,
+            "仅发送失败的邮件可重发",
+            &list_query,
         )),
         // R18 P2：写库失败必须与「状态不符」区分；R19 收敛：原始 rusqlite
         // 错误只写日志，不回显给 UI（与 email_undo_send 同口径）。
         Err(err) => {
             eprintln!("[resend] 重发回草稿写库失败（id={id}）：{err}");
-            Resp::hx_redirect(&format!(
-                "/emails/{id}?error={}",
-                urlencode("重发失败，请稍后重试")
+            Resp::hx_redirect(&status_error_redirect(
+                id,
+                "重发失败，请稍后重试",
+                &list_query,
             ))
         }
     }
@@ -3938,6 +3985,24 @@ pub(super) fn frame_of(
 /// 参数来自列表行链接（见 MainCtx.list_query）；未携带时按邮件所在 folder。
 /// 全部走白名单/夹取：q 需 urlencode（用户输入），folder 只放行已知值，
 /// 页码夹取到 1..=10 万防畸形查询串撑爆。
+/// 与 `list_query_of` 同口径，但请求本身没有查询串时返回空串。
+/// 撤销/重发/状态轮询并非列表入口：无上下文时凭空塞一个 `folder=draft`
+/// 会改变默认跳转 URL（原行为是 `/compose?draft_id=…`），也污染轮询地址。
+fn list_query_of_optional(req: &Req, fallback_folder: &str) -> String {
+    const LIST_KEYS: &[&str] = &[
+        "folder", "unread", "external", "q", "page", "per", "sort", "from", "df", "dt", "att",
+    ];
+    let has_list_key = req.query.split('&').any(|kv| {
+        let key = kv.split_once('=').map(|(k, _)| k).unwrap_or(kv);
+        LIST_KEYS.contains(&key)
+    });
+    if has_list_key {
+        list_query_of(req, fallback_folder)
+    } else {
+        String::new()
+    }
+}
+
 fn list_query_of(req: &Req, fallback_folder: &str) -> String {
     let get = |name: &str| req.query_param(name);
     let folder = match get("folder").as_deref() {

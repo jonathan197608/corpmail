@@ -79,6 +79,32 @@ fn notified_set_keeps_ids_when_notification_fails() {
     assert!(select_pending(&notified, vec![(7, "x".into())]).is_empty());
 }
 
+/// R30：失败批次须真正留下重试机会——写回待办、下轮取出、取出即清空。
+/// 同时钉死上限截断，避免通知中心长期不可用时待办无界增长。
+#[test]
+fn r30_failed_notification_ids_are_requeued_for_next_round() {
+    let _ = take_retry_ids(); // 前序测试残留隔离
+    let batch = vec![(9_000_001_i64, "A".to_string()), (9_000_002, "B".to_string())];
+    record_retry_failed(&batch);
+    let taken = take_retry_ids();
+    assert_eq!(taken.len(), 2, "失败批次的 id 须全部留待下轮");
+    assert!(taken.contains(&9_000_001) && taken.contains(&9_000_002));
+    assert!(take_retry_ids().is_empty(), "取出后须清空，避免重复通知");
+
+    record_retry_failed(&batch);
+    assert!(
+        take_retry_ids().contains(&9_000_001),
+        "下一轮再次失败仍须重新入队"
+    );
+    let _ = take_retry_ids();
+
+    for i in 0..(RETRY_MAX + 5) {
+        record_retry_failed(&[(i as i64, String::new())]);
+    }
+    let capped = take_retry_ids();
+    assert!(capped.len() <= RETRY_MAX, "待重试集合必须限幅：{}", capped.len());
+}
+
 /// 上限截断：达到 NOTIFIED_MAX 后整表清空，防止常驻进程无限增长
 #[test]
 fn notified_set_caps_growth() {
@@ -181,5 +207,23 @@ fn r14_notify_commits_only_after_show_success() {
     assert!(
         !body[..commit].contains("select_pending(&mut"),
         "筛选阶段不得消费去重集合"
+    );
+}
+
+/// R30：失败批次必须真的写入待重试集合，并在下一轮入口取出；只「不 commit」
+/// 无法覆盖时间窗前移后的真实失败模式。
+#[test]
+fn r30_notify_requeues_failed_ids_in_production_path() {
+    let src_path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/notify.rs");
+    let src = std::fs::read_to_string(src_path).expect("读取 notify.rs");
+    let body = &src[src.find("pub fn on_fetch_finished").expect("入口存在")..];
+    assert!(
+        body.contains("take_retry_ids()"),
+        "每轮入口须取出待重试 id 并并入候选"
+    );
+    let else_at = body.find("} else {").expect("通知失败分支存在");
+    assert!(
+        body[else_at..].contains("record_retry_failed(&pending)"),
+        "失败分支须把本批 id 写回待重试集合"
     );
 }

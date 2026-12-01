@@ -31,7 +31,7 @@ Tauri 2 + htmx 构建，Rust 端渲染，运行时无 Node 依赖。预置中国
 ### Windows（生产版本仅商店 / 直发双渠道）
 
 - **Microsoft Store（MSIX）**：商店渠道分发，认证后可从商店获取；安装包由 Microsoft 商店签名
-- **GitHub Release / 内网（NSIS）**：见 [Releases](https://github.com/jonathan197608/corpmail/releases)，运行 `CorpMail_x64-setup.exe` 默认安装到 `C:\Program Files\CorpMail`。该安装器**未做代码签名**，首次运行时 Windows SmartScreen 会提示「未知发布者」，需点「更多信息 → 仍要运行」
+- **GitHub Release / 内网（NSIS）**：见 [Releases](https://github.com/jonathan197608/corpmail/releases)，运行 `CorpMail_<version>_x64-setup.exe`（随 Cargo.toml 版本号，例如 `CorpMail_0.3.0_x64-setup.exe`）默认安装到 `C:\Program Files\CorpMail`。该安装器**未做代码签名**，首次运行时 Windows SmartScreen 会提示「未知发布者」，需点「更多信息 → 仍要运行」
 
 > 两种渠道共享同一数据目录（`%APPDATA%\com.corpmail.desktop`），数据互通；单实例互斥不跨渠道，请勿同时运行两个渠道实例。安装器内嵌 WebView2 官方引导器（静默模式），无 Runtime 的机器会自动安装。
 
@@ -114,13 +114,14 @@ scripts/dev-macos.sh             # 构建 → 重签 → 启动
 
 ```bash
 cd src-tauri
-cargo clippy --all-targets -- -D warnings
-cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings  # Windows 交叉目标（build-windows.sh 同款，不可与上式并行）
-cargo test --lib -- --test-threads=1    # 单测各自持临时目录 + 钥匙串走 keyfile 分支，须串行
-cargo audit                             # 依赖 CVE 扫描（npm 侧见 e2e/package.json）
+cargo clippy --all-targets --offline -- -D warnings
+cargo clippy --all-targets --offline --target x86_64-pc-windows-gnu -- -D warnings  # Windows 交叉目标（build-windows.sh 同款，不可与上式并行）
+cargo test --lib --offline -- --test-threads=1  # 单测各自持临时目录 + 钥匙串走 keyfile 分支，须串行
 cd .. && node --test e2e/unit/*.test.mjs  # 前端行为测试（Node vm 假 DOM/假时钟；已并入 run.sh 第 0 步）
 cd .. && ./e2e/run.sh                   # 完整 GUI E2E（三阶段；第 0 步含前端行为测试）
 ```
+
+门禁须在离线模式复现终值；两条 clippy 命令**不可并行**，变异验证不得与全量门禁并行，输出重定向后核对 `test result:` / `Finished`。依赖 CVE 扫描用 `cargo audit` 按需单独跑，不计入上述全绿终值。
 
 E2E 三个阶段：主链路 `specs/*.spec.mjs` → 重装复用 `specs/phase2/08-*` → 生产后台迁移链
 `specs/phase3/09-*`。前两阶段走同步迁移分支（95/90 断言同步响应），第三阶段由脚本临时注入

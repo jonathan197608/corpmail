@@ -20,12 +20,43 @@ const MAX_BODY_CHARS: usize = 120;
 /// 达上限整表清空——代价是极端清空后同轮可能重复通知一次，属可接受的
 /// 稀有退化（通知本就是尽力而为的增值体验）
 const NOTIFIED_MAX: usize = 50_000;
+
+/// 通知失败待重试 id 上限（R30）。只保留最近一批的规模，避免通知中心长期
+/// 不可用时待办无界增长或对库做大量逐 id 查询；满表整表清空与 NOTIFIED_MAX
+/// 同口径，属尽力而为通知的稀有退化。
+const RETRY_MAX: usize = 200;
 type NotifiedSet = std::sync::Mutex<std::collections::HashSet<i64>>;
+type RetrySet = std::sync::Mutex<std::collections::HashSet<i64>>;
 
 /// HashSet::new 非 const fn（RandomState），沿用 OnceLock 惰性初始化
 fn notified_set() -> &'static NotifiedSet {
     static SET: std::sync::OnceLock<NotifiedSet> = std::sync::OnceLock::new();
     SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// R30：`.show()` 失败的 id 留在这里，下一轮无条件并入候选。
+/// 旧实现只「不 commit_notified」，但候选下界是下一轮开始时刻，失败批次的
+/// created_at 必小于该下界，「保留重试机会」实际不可达。
+fn retry_set() -> &'static RetrySet {
+    static SET: std::sync::OnceLock<RetrySet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 下一轮开始前取出全部待重试 id（取出即清空，避免同一批反复通知）。
+fn take_retry_ids() -> Vec<i64> {
+    let mut retry = retry_set().lock().unwrap_or_else(|e| e.into_inner());
+    retry.drain().collect()
+}
+
+/// `.show()` 失败后把本批 id 写回待重试集合。
+fn record_retry_failed(ids: &[(i64, String)]) {
+    let mut retry = retry_set().lock().unwrap_or_else(|e| e.into_inner());
+    if retry.len() >= RETRY_MAX {
+        retry.clear();
+    }
+    for (id, _) in ids {
+        retry.insert(*id);
+    }
 }
 
 /// 进程内去重**筛选**：只剔除已通知过的 id，不消费（R14）。
@@ -54,36 +85,68 @@ fn commit_notified(notified: &mut std::collections::HashSet<i64>, ids: &[(i64, S
     }
 }
 
+/// 本轮时间窗内新入库且仍未读的邮件（原 `on_fetch_finished` 内联查询）。
+fn query_window_candidates(conn: &rusqlite::Connection, since: i64) -> Vec<(i64, String)> {
+    conn.prepare(
+        "SELECT id, COALESCE(subject, '') FROM emails
+          WHERE direction = 'in' AND folder = 'inbox' AND unread = 1
+            AND created_at >= ?1 AND created_at <= ?2
+          ORDER BY id",
+    )
+    .and_then(|mut stmt| {
+        let rows = stmt.query_map([since, crate::mail::now_epoch()], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.filter_map(Result::ok).collect::<Vec<_>>())
+    })
+    .unwrap_or_else(|err| {
+        eprintln!("[notify] 查询新邮件失败（不影响收件）：{err}");
+        Vec::new()
+    })
+}
+
+/// R30：上一轮 `.show()` 失败的 id 逐条重查当前状态。已读/被删的不再通知，
+/// 避免拿旧主题打扰用户；逐 id 查询的规模由 RETRY_MAX 限死。
+fn query_retry_candidates(
+    conn: &rusqlite::Connection,
+    ids: &std::collections::HashSet<i64>,
+) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    for id in ids {
+        let row = conn.query_row(
+            "SELECT id, COALESCE(subject, '') FROM emails
+              WHERE id = ?1 AND direction = 'in' AND folder = 'inbox' AND unread = 1",
+            [*id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        );
+        if let Ok(row) = row {
+            out.push(row);
+        }
+    }
+    out
+}
+
 /// 一轮收件完成后调用：发一条新邮件摘要系统通知。
 ///
 /// `db_path`：主库路径（自建独立连接查询，WAL 下与收件/主连接不互阻）；
-/// `since` = 本轮开始时刻（epoch 秒），窗口内新入库且未读的邮件即候选。
+/// `since` = 本轮开始时刻（epoch 秒），窗口内新入库且未读的邮件即候选；
+/// 上一轮 `.show()` 失败的 id 从 retry_set 取出后无条件并入候选（R30）。
 /// 查询/通知任何失败均静默忽略（增值体验，不阻断收件主流程）。
 pub fn on_fetch_finished<R: tauri::Runtime>(app: &tauri::AppHandle<R>, db_path: &Path, since: i64) {
     let Ok(conn) = crate::db::open(db_path) else {
         eprintln!("[notify] 打开数据库失败（通知跳过）");
         return;
     };
-    // 窗口内未读新件（inbox 方向；发件箱同步是自己发的信，不通知）。
-    // 窗口上界取当前时刻（审计 L4：原 since+3600 在单轮收件超 1 小时后
-    // 会漏掉窗口外入库的邮件，且 id 去重不补漏）；重叠部分由 id 去重兜住
-    let candidates: Vec<(i64, String)> = conn
-        .prepare(
-            "SELECT id, COALESCE(subject, '') FROM emails
-              WHERE direction = 'in' AND folder = 'inbox' AND unread = 1
-                AND created_at >= ?1 AND created_at <= ?2
-              ORDER BY id",
-        )
-        .and_then(|mut stmt| {
-            let rows = stmt.query_map([since, crate::mail::now_epoch()], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?;
-            Ok(rows.filter_map(Result::ok).collect::<Vec<_>>())
-        })
-        .unwrap_or_else(|err| {
-            eprintln!("[notify] 查询新邮件失败（不影响收件）：{err}");
-            Vec::new()
-        });
+    // R30：先取上一轮失败待办，再并入本轮窗口候选。两条查询按 id 去重，
+    // 避免同一封邮件在一条摘要里出现两次。
+    let retry_ids: std::collections::HashSet<i64> = take_retry_ids().into_iter().collect();
+    let mut candidates = query_retry_candidates(&conn, &retry_ids);
+    let mut seen: std::collections::HashSet<i64> = retry_ids.iter().copied().collect();
+    for (id, subject) in query_window_candidates(&conn, since) {
+        if seen.insert(id) {
+            candidates.push((id, subject));
+        }
+    }
     if candidates.is_empty() {
         return;
     }
@@ -115,7 +178,10 @@ pub fn on_fetch_finished<R: tauri::Runtime>(app: &tauri::AppHandle<R>, db_path: 
         let mut notified = notified_set().lock().unwrap_or_else(|e| e.into_inner());
         commit_notified(&mut notified, &pending);
     } else {
-        eprintln!("[notify] 系统通知发送失败（不影响收件，本批保留重试机会）");
+        // R30：真正留下重试机会——id 回退到 retry_set，下一轮无条件并入候选
+        // （原实现只不 commit，时间窗前移后永远筛不到）。
+        record_retry_failed(&pending);
+        eprintln!("[notify] 系统通知发送失败（不影响收件，本批 {} 封留待下轮重试）", pending.len());
     }
 }
 

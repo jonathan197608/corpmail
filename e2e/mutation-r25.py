@@ -74,8 +74,9 @@ def main():
     rel, old, new, (cwd, argv) = MUTATIONS[name]
     path = ROOT / rel
     original = path.read_text(encoding="utf-8")
-    if old not in original:
-        print(f"变异锚点未找到（可能已被其他改动覆盖）: {rel}", file=sys.stderr)
+    count = original.count(old)
+    if count != 1:
+        print(f"变异锚点必须唯一，实际 {count} 处: {rel}", file=sys.stderr)
         return 2
     try:
         path.write_text(original.replace(old, new, 1), encoding="utf-8")

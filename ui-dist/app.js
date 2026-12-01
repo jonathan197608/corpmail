@@ -644,6 +644,9 @@ async function mbxMigListen() {
         mbxMigSet(mbxMigPhasePct(p), p.detail || '正在迁移…');
     });
     await add('migration-done', function (e) {
+        // R30：与 progress 同口径——失败终态后到达的迟到 done 不得把失败
+        // 文案覆盖成成功、更不得收起「重试/返回」出口（exit 未生效时是唯一出路）。
+        if (mbxMigFailed) return;
         // R10：拿到终态就不再看门狗（应用随后自动退出）
         mbxMigStopWatchdog();
         // C4：成功态不留任何出口，别把确认态的「继续等待 / 返回」挂在 100% 上
@@ -1061,6 +1064,9 @@ function mbxRefreshList() {
         // C15：换入后按状态机重建勾选（不重置 stateBox）
         document.body.dispatchEvent(new CustomEvent('mbx:listRowsRefreshed'));
     }).catch(function () {
+        // R30：与 .then()/beforeSwap 同口径——代次不符说明已有更新的刷新
+        // 成功换入，过期请求的失败不能再弹红 toast 覆盖正确结果。
+        if (my !== mbxRefreshSeq) return;
         if (typeof mbxToast === 'function') {
             mbxToast('邮件列表刷新失败，请稍后重试', 'err', 6000);
         }
@@ -2126,6 +2132,13 @@ function mbxComposePrecheck(ev) {
     };
     // 拦截：表单顶部错误条（.err 复用服务端错误样式；.precheck 供下次先清旧条）
     var fail = function (msg) {
+        // R30：这是「请求被硬拦」的第三条路径——不发请求就不会触发
+        // htmx:afterRequest，也不是确认框取消（不走 onCancel）。不清标志会让
+        // 空正文/空主题的确认在修好收件人后被静默跳过，直接投递。
+        if (elt.dataset) {
+            delete elt.dataset.mbxBodyOk;
+            delete elt.dataset.mbxSubjOk;
+        }
         if (card) {
             var note = document.createElement('div');
             note.className = 'compose-note err precheck';

@@ -119,6 +119,21 @@ test('空正文且无附件是硬拦，不进确认态', () => {
     assert.ok(h.notes.some((t) => t && t.includes('正文不能为空')), '应插入错误条');
 });
 
+test('R30：硬拦 fail() 清掉已确认标志，修好收件人后仍要重新确认', () => {
+    const fields = { to_addrs: 'a@b.c', subject: '', body_text: '' };
+    const h = harness(fields);
+    assert.equal(h.fire(), true); // 空正文确认
+    assert.equal(h.fire(), true); // 空主题确认
+    assert.equal(h.elt.dataset.mbxBodyOk, '1');
+    assert.equal(h.elt.dataset.mbxSubjOk, '1');
+
+    fields.to_addrs = ''; // 550ms 内清空收件人 → fail() 硬拦
+    assert.equal(h.fire(), true);
+    assert.ok(h.notes.some((t) => t && t.includes('请填写收件人')));
+    assert.equal(h.elt.dataset.mbxBodyOk, undefined, '硬拦须作废正文确认');
+    assert.equal(h.elt.dataset.mbxSubjOk, undefined, '硬拦须作废主题确认');
+});
+
 test('两个处理器都注册到 body 上（接线不得漏）', () => {
     const h = harness();
     assert.deepEqual(

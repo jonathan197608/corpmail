@@ -108,6 +108,18 @@ fn broken_fallback(
     broken_fallback_at(anchor, path, reason, stamp, 1001).map(|map| (map, true))
 }
 
+/// 解析单行 `key = "value"` / `key = 'value'`，兼容 TOML basic/literal 字符串与转义。
+///
+/// R30：损坏自愈只能逐行救场（整文件语法坏），但引号形态必须与生产
+/// `toml::to_string` 一致。toml_edit 的 `infer_style` 对含 `\` 的路径会写
+/// literal string（单引号），早先的 `trim_matches('"')` 在 Windows 上恒失败。
+/// 用解析器而非手工裁切，避免再漏一种合法 TOML 写法。
+fn parse_toml_string_line(line: &str, key: &str) -> Option<String> {
+    toml::from_str::<BTreeMap<String, String>>(line.trim())
+        .ok()?
+        .remove(key)
+}
+
 /// 与 `broken_fallback` 同逻辑，但时间戳与候选数由调用方给定。
 /// 测试用固定 stamp + `max_candidates=1` 预占唯一候选名制造 rename 失败（C16）；
 /// 生产始终走当前时间与 base + 1000 个后缀。
@@ -166,14 +178,23 @@ fn broken_fallback_at(
         let key = crate::state::keys::DATA_DIR;
         for line in text.lines() {
             let line = line.trim();
-            let Some(rest) = line.strip_prefix(key).and_then(|s| s.trim_start().strip_prefix('='))
-            else {
+            if line
+                .strip_prefix(key)
+                .and_then(|s| s.trim_start().strip_prefix('='))
+                .is_none()
+            {
+                continue;
+            }
+            // R30：不能手工 trim 引号。生产 `toml::to_string` 经 toml_edit 的
+            // infer_style 对含 `\` 的 Windows 路径产出 literal string（单引号），
+            // 只剥双引号会把 `'C:\...'` 整串带进 Path::new，is_dir() 恒 false。
+            // 整行交给 TOML 解析器，basic/literal 与转义口径一次对齐。
+            let Some(val) = parse_toml_string_line(line, key) else {
                 continue;
             };
-            let val = rest.trim().trim_matches('"').trim();
-            let p = Path::new(val);
+            let p = Path::new(&val);
             if !val.is_empty() && p.is_dir() {
-                recovered.insert(key.to_string(), val.to_string());
+                recovered.insert(key.to_string(), val);
                 break;
             }
         }

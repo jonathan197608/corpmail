@@ -339,12 +339,18 @@ fn r24_broken_fallback_recovers_data_dir_pointer() {
     let data_dir = anchor.join("custom-data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let cfg = anchor.join(CONFIG_FILE);
-    // TOML 整体损坏（缺右括号），但 data_dir 行完好
-    std::fs::write(
-        &cfg,
-        format!("data_dir_override = \"{}\"\naccount_prefix = [broken\n", data_dir.display()),
-    )
-    .unwrap();
+    // R30：用生产 save() 写出配置再破坏其他行，保证引号形态与真实写入一致
+    // （早先手写双引号在 Unix 下恰好合法，掩盖了 Windows literal 分支）。
+    let mut good = BTreeMap::new();
+    good.insert(
+        keys::DATA_DIR.to_string(),
+        data_dir.to_string_lossy().into_owned(),
+    );
+    good.insert(keys::ACCOUNT_PREFIX.to_string(), "e2e".to_string());
+    save(&anchor, &good).unwrap();
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str("account_prefix = [broken\n");
+    std::fs::write(&cfg, text).unwrap();
     let (map, recovered) = load_with_status(&anchor).unwrap();
     assert_eq!(
         map.get(keys::DATA_DIR).map(String::as_str),
@@ -360,5 +366,59 @@ fn r24_broken_fallback_recovers_data_dir_pointer() {
     assert!(
         !recovered_again,
         "健康配置不得因历史 broken-* 备份长期显示损坏横幅"
+    );
+}
+
+#[test]
+fn r30_broken_fallback_recovers_literal_string_pointer() {
+    // R30：literal string（单引号）是 TOML 合法写法，也是含 `\` 的 Windows
+    // 路径由 toml_edit infer_style 产出的形态；Unix 下用单引号即可复现分支。
+    let anchor = std::env::temp_dir().join(format!("mbx-conf-r30-lit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&anchor);
+    std::fs::create_dir_all(&anchor).unwrap();
+    let data_dir = anchor.join("custom-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        anchor.join(CONFIG_FILE),
+        format!(
+            "data_dir_override = '{}'\naccount_prefix = [broken\n",
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+    let (map, recovered) = load_with_status(&anchor).unwrap();
+    assert_eq!(
+        map.get(keys::DATA_DIR).map(String::as_str),
+        Some(data_dir.to_string_lossy().as_ref()),
+        "literal 形态的数据目录指针须被恢复：{map:?}"
+    );
+    assert!(recovered);
+    let _ = std::fs::remove_dir_all(&anchor);
+}
+
+#[test]
+fn r30_parse_toml_string_line_handles_windows_literal_and_basic() {
+    // 不依赖 Windows 环境即可钉死反斜杠路径的两种 TOML 字符串形态。
+    assert_eq!(
+        parse_toml_string_line(r"data_dir_override = 'C:\Users\me\Mail'", keys::DATA_DIR).as_deref(),
+        Some(r"C:\Users\me\Mail")
+    );
+    assert_eq!(
+        parse_toml_string_line(
+            r#"data_dir_override = "C:\\Users\\me\\Mail""#,
+            keys::DATA_DIR
+        )
+        .as_deref(),
+        Some(r"C:\Users\me\Mail")
+    );
+    assert_eq!(
+        parse_toml_string_line("data_dir_override = 7", keys::DATA_DIR),
+        None,
+        "非字符串值不得混入配置 map"
+    );
+    assert_eq!(
+        parse_toml_string_line("other_key = 'x'", keys::DATA_DIR),
+        None,
+        "无关键不得被当作数据目录指针"
     );
 }

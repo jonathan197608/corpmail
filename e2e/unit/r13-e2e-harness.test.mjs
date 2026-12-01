@@ -45,6 +45,23 @@ test('T2 六 pane 几何循环须有 stale-DOM 守卫（旧 pane 首帧）', () 
     assert.match(body, /tabLabels\[tab\]/, '须按 tab 断对应文案，不能只断元素存在');
 });
 
+test('R30 06 spec 每处 waitBoot 后须有目标页特征守卫', () => {
+    // waitBoot() 只是「#boot 不存在」的负向断言，ui:// 导航首帧可能仍是旧 DOM。
+    const lines = read('e2e/specs/06-contacts-templates.spec.mjs').split('\n');
+    const spots = lines
+        .map((line, i) => (line.includes('await waitBoot()') ? i : -1))
+        .filter((i) => i >= 0);
+    assert.ok(spots.length >= 8, '06 spec 的 waitBoot 守卫点不得被删空');
+    for (const i of spots) {
+        const after = lines.slice(i + 1, i + 4).join('\n');
+        assert.match(
+            after,
+            /waitText|waitPaneVisible|waitRows/,
+            `第 ${i + 1} 行 waitBoot 后 3 行内必须有目标页守卫（实际：${after.trim()}）`,
+        );
+    }
+});
+
 test('R23 T2 第二组几何循环与 templates 块也须有 stale-DOM 守卫', () => {
     const src = read('e2e/specs/03-settings.spec.mjs');
     // 第二组 receive/sync 循环

@@ -5,7 +5,7 @@
    轮询自然停止；服务端渲染同一模板即完成「停止」逻辑，无前端判断 #}
 {% import "icons.html" as ic %}
 {% set polling = (email.status == 'queued' or email.status == 'sending') and not email.delivered %}
-<div id="mail-status" aria-live="polite"{% if polling %} hx-get="/emails/{{ email.id }}/statusbar" hx-trigger="every 2s" hx-target="this" hx-swap="outerHTML"{% endif %}>
+<div id="mail-status" aria-live="polite"{% if polling %} hx-get="/emails/{{ email.id }}/statusbar{% if status_list_query %}?{{ status_list_query }}{% endif %}" hx-trigger="every 2s" hx-target="this" hx-swap="outerHTML"{% endif %}>
     {% if email.too_large %}
     <div class="md-status sending">{{ ic.icon('warning') }} 该邮件体积超过本地单封上限：正文与附件未下载（详情见正文说明）。可用网页邮箱查看完整内容，或在 设置 → 收件同步 中调高上限。</div>
     {% endif %}
@@ -15,7 +15,7 @@
     {# A1 撤销窗口：8 秒内点进详情仍可拦截 #}
     <div class="md-status sending">{{ ic.icon('hourglass') }} 即将发送（撤销窗口内）
         <button type="button" class="btn small"
-                hx-post="/emails/{{ email.id }}/undo-send"
+                hx-post="/emails/{{ email.id }}/undo-send{% if status_list_query %}?{{ status_list_query }}{% endif %}"
                 hx-trigger="click throttle:500ms" hx-disabled-elt="this">撤销发送</button>
     </div>
     {% else %}
@@ -24,7 +24,7 @@
        诱导用户去编辑页清空时间，而「清空后点发送」是立即发出而非取消定时。 #}
     <div class="md-status sending">{{ ic.icon('clock') }} 已定时：<b>{{ email.scheduled_full }}</b> 自动发送。
         <button type="button" class="btn small"
-                hx-post="/emails/{{ email.id }}/undo-send?cancel_only=1"
+                hx-post="/emails/{{ email.id }}/undo-send?cancel_only=1{% if status_list_query %}&{{ status_list_query }}{% endif %}"
                 hx-trigger="click throttle:500ms" hx-disabled-elt="this">取消定时</button>
     </div>
     <div class="sched-tip">取消定时后草稿保留，可编辑调整时间再重新定时。</div>
@@ -43,7 +43,7 @@
     {% elif email.status == 'failed' %}
     <div class="md-status failed">{{ ic.icon('x') }} 发送失败：{{ email.error }}
         <button type="button" class="btn small"
-                hx-post="/emails/{{ email.id }}/resend"
+                hx-post="/emails/{{ email.id }}/resend{% if status_list_query %}?{{ status_list_query }}{% endif %}"
                 hx-trigger="click throttle:500ms"
                 hx-disabled-elt="this">重新编辑发送</button>
     </div>

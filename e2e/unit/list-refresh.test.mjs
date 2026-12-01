@@ -115,6 +115,18 @@ test('刷新失败落 toast，不再静默', async () => {
     assert.equal(h.calls.events.length, 0, '失败时不得派发重建事件');
 });
 
+test('R30：过期刷新失败不得弹 toast 覆盖更新的成功结果', async () => {
+    const h = harness({
+        ajax: (n) => (n === 1 ? Promise.reject(new Error('stale')) : Promise.resolve()),
+    });
+    const stale = h.ctx.mbxRefreshList();
+    const fresh = h.ctx.mbxRefreshList();
+    await fresh;
+    await stale;
+    assert.equal(h.calls.toasts.length, 0, '旧代次失败的 toast 必须被丢弃');
+    assert.equal(h.calls.events.length, 1, '成功那次仍须派发一次重建事件');
+});
+
 test('不在列表页时不发请求', () => {
     const h = harness();
     h.els['list-area'] = null;

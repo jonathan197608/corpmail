@@ -311,6 +311,28 @@ test('P1-1：error 后迟到的 progress 不得收起「重试/返回」出口�
     assert.equal(vm.runInContext('mbxMigWatchdog', h.ctx), null, '失败态看门狗已停');
 });
 
+test('R30：error 后迟到的 done 不得覆盖失败文案或收起出口', async () => {
+    const h = harness({
+        fetchImpl: async () => ({
+            ok: true, status: 200,
+            headers: { get: (k) => (k === 'X-CorpMail-Migration' ? 'background' : null) },
+            text: async () => '',
+        }),
+    });
+    await h.run();
+    h.fire('migration-error', '目标目录不可写');
+    assert.equal(h.dom.buttons.retry.hidden, false);
+    // 同批入队的成功终态（解绑前派发）——与 progress 同口径必须忽略
+    h.fire('migration-done', '数据迁移已完成');
+    assert.equal(h.dom.buttons.retry.hidden, false, '迟到 done 不得收起重试出口');
+    assert.equal(h.dom.buttons.close.hidden, false, '迟到 done 不得收起返回出口');
+    assert.ok(
+        h.dom.detail.textContent.includes('目标目录不可写')
+            && !h.dom.detail.textContent.includes('数据迁移已完成'),
+        '失败文案不得被迟到 done 覆盖（实际：' + h.dom.detail.textContent + '）',
+    );
+});
+
 test('A4：二次 mbxMigOpen 复位上次失败态（复查 R5）', async () => {
     // 点名覆盖：二次进入模态时进度条/详情文案/失败按钮复位——复用旧 DOM 时
     // 若不复位，用户带着上一轮「迁移冻结中 + 返回」进场，一点就关掉正在跑的迁移
