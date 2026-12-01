@@ -376,6 +376,14 @@ fn preview_kind_falls_back_to_extension_for_octet_stream() {
     assert_eq!(preview_kind_of("image/svg+xml", "图.svg"), "");
     assert_eq!(preview_kind_of("", "图.svg"), "");
     assert_eq!(preview_kind_of("application/octet-stream", "图.svg"), "");
+    // R31：白名单唯一真源——avif 可内嵌；tiff/ico 等非白名单 image/* 不再
+    // 误判 img（否则 view 端点返回 octet-stream，前端 <img> 必破图）。
+    assert_eq!(preview_kind_of("image/avif", "图.avif"), "img");
+    assert_eq!(preview_kind_of("image/tiff", "图.tiff"), "");
+    assert_eq!(preview_kind_of("image/x-icon", "图.ico"), "");
+    assert_eq!(preview_kind_of("application/octet-stream", "图.ico"), "");
+    assert!(inline_image_mime("image/AVIF; charset=binary"));
+    assert!(!inline_image_mime("image/svg+xml"));
     // B8 Office 扩展名/MIME
     assert_eq!(
         preview_kind_of("application/octet-stream", "报告.docx"),

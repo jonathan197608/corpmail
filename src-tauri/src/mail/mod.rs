@@ -2460,6 +2460,20 @@ pub struct AttachView {
     pub save_name: String,
 }
 
+/// R31：可安全内嵌预览的位图 MIME 白名单（唯一真源）。
+///
+/// `/proxy/image` 与邮件附件 view 端点共用此集合：此前附件 `preview_kind_of`
+/// 对任何 `image/*`（除 svg）都判 img，而 view 端点内联只放行 5 种、代理路径
+/// 放行 6 种（含 avif）——三处口径分叉，avif/tiff/ico 附件点击预览必破图。
+/// SVG 可执行脚本，明确排除。
+pub fn inline_image_mime(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(
+        m.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif"
+    )
+}
+
 /// 附件预览方式判定（M5）：MIME 优先；MIME 缺失或为 octet-stream 时按文件扩展名兜底
 /// （真实邮件附件头常不规范）；text/html 与 image/svg+xml 归入不可预览
 /// （内嵌渲染会执行脚本）
@@ -2472,7 +2486,9 @@ fn preview_kind_of(mime: &str, filename: &str) -> &'static str {
             .unwrap_or("")
             .to_ascii_lowercase();
         return match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => "img",
+            // R31：去掉 ico——它不是 inline_image_mime 白名单成员，留着会让
+            // 无 MIME 的 .ico 附件显示预览按钮却拿到 octet-stream 破图。
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" => "img",
             "pdf" => "pdf",
             "txt" | "csv" | "log" | "json" | "xml" | "md" | "yml" | "yaml" | "ini" | "conf"
             | "sql" | "toml" | "ts" | "js" | "css" => "text",
@@ -2498,8 +2514,9 @@ fn preview_kind_of(mime: &str, filename: &str) -> &'static str {
     ) {
         return "text";
     }
-    // SVG 可携带脚本：顶层渲染会执行，不按图片内嵌预览
-    if m.starts_with("image/") && m != "image/svg+xml" {
+    // R31：只把白名单内的位图判为可内嵌（含 avif）。tiff/ico 等非白名单
+    // image/* 不再显示预览按钮，避免点击后拿到 octet-stream 破图。
+    if inline_image_mime(&m) {
         return "img";
     }
     match m.as_str() {
@@ -3907,6 +3924,12 @@ fn mime_of(filename: &str) -> &'static str {
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
+        // R31：与 inline_image_mime 白名单对齐——自己添加附件时若把
+        // webp/bmp/avif 写成 octet-stream，view 端点会因非白名单强制下载，
+        // 而详情页又判 img 显示预览按钮，点击必破图。
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("avif") => "image/avif",
         Some("txt") => "text/plain",
         Some("zip") => "application/zip",
         // 第九轮 P2-9：Office 开放格式必须用标准 MIME——旧口径把 docx/xlsx 写成

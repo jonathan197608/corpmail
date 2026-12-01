@@ -135,11 +135,12 @@ test('不在列表页时不发请求', () => {
 });
 
 test('A11：mbxRefreshSide 的 htmx.ajax reject 有 toast 兜底（无 unhandledRejection）', async () => {
-    // C15 锚点外的侧栏刷新：直接截取整段源码进 vm，替换 htmx.ajax 为 reject
-    const fnStart = APP_JS.indexOf('function mbxRefreshSide()');
-    assert.ok(fnStart > 0, 'mbxRefreshSide 必须存在');
-    const fnEnd = APP_JS.indexOf('\n}\n', fnStart) + 3; // 顶层函数收尾 + 空行
-    const src = APP_JS.slice(fnStart, fnEnd);
+    // R31：侧栏刷新已加独立代次与 beforeSwap 守卫，源码段改从 R31 core 锚点
+    // 整体截取（否则 mbxSideSwapGuardBound / MBX_SIDE_SEQ_HEADER 未定义）。
+    const sideStart = APP_JS.indexOf('// --- R31 side refresh core START ---');
+    const sideEnd = APP_JS.indexOf('// --- R31 side refresh core END ---');
+    assert.ok(sideStart > 0 && sideEnd > sideStart, 'app.js 必须有 R31 side core 锚点');
+    const src = APP_JS.slice(sideStart, sideEnd);
     assert.match(src, /\.catch/, 'A11：mbxRefreshSide 必须带 .catch 兜底');
 
     let toastMsg = null;
@@ -150,13 +151,13 @@ test('A11：mbxRefreshSide 的 htmx.ajax reject 有 toast 兜底（无 unhandled
                 sel === 'aside.side .folder.on'
                     ? { getAttribute: () => '/list?folder=sent' }
                     : sel === 'aside.side' ? {} : null,
+            body: { addEventListener: () => {} },
         },
         htmx: {
             ajax: () => Promise.reject(new Error('协议层失败')),
         },
         mbxToast: (m) => { toastMsg = m; },
     });
-    ctx.addEventListener = () => {};
     // R9：只移除本用例新增的监听器——removeAllListeners 会误删 node:test 自身的
     const onReject = () => { rejectionUnhandled = true; };
     process.on('unhandledRejection', onReject);

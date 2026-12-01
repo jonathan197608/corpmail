@@ -12,6 +12,10 @@ import fs from 'node:fs'
 describe('95 数据目录迁移与冻结', () => {
   it('迁移前：更换位置可用，无冻结横幅', async () => {
     await goto('/settings/storage')
+    // R31：waitBoot() 只断 #boot 不存在（负向断言），ui:// 首帧可能仍是
+    // 上一条用例的旧 DOM。必须等目标 pane 特征文案再读，否则 null 分支
+    // 让下列负向断言在错页上恒真。
+    await waitText('#settings-pane', '数据与附件')
     const st = await browser.execute(() => {
       const pane = document.getElementById('settings-pane')
       const move = Array.from(pane.querySelectorAll('button')).find((b) =>
@@ -79,6 +83,10 @@ describe('95 数据目录迁移与冻结', () => {
   // 内存里，迁移完成自动退出即全丢。撰写页必须收敛成只读提示，入口置灰。
   it('A10 冻结期撰写页只读、撰写入口置灰', async () => {
     await goto('/compose')
+    // R31：同上，等冻结期撰写页 h1 挂载再读；否则非撰写页上 hasForm=false 恒真。
+    // 冻结期 /compose 走 migration_compose.html（h1=撰写邮件），不是常规
+    // compose.html 的「撰写新邮件」——必须按目标页实际文案守卫。
+    await waitText('h1', '撰写邮件')
     const st = await browser.execute(() => {
       const btn = document.querySelector('.compose-btn')
       return {

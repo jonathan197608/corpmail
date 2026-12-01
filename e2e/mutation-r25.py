@@ -18,6 +18,9 @@ CARGO = os.path.expanduser("~/.cargo/bin/cargo")
 
 # (相对路径, 原文, 变异文, 测试命令[cwd, argv])
 MUTATIONS = {
+    # R31：四个 worker 的 None 分支本身完全同形，旧锚点 count=4 → 永久 exit 2，
+    # 「4/5 KILL」声明不实。收窄到 seen worker（尾部 notify_seen() 唯一），
+    # 护栏测试遍历四个 worker，改 seen 一处即足以验证鉴别力。不放宽 count!=1。
     "worker_none_return": (
         "src-tauri/src/lib.rs",
         """                None => {
@@ -25,8 +28,18 @@ MUTATIONS = {
                     // 然后继续下一轮，避免 worker 永久停摆。
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     continue;
-                }""",
-        """                None => return,""",
+                }
+            }
+        }
+    });
+    // 崩溃残留补发（上次进程在标志置位后退出，server 侧仍显示未读）
+    handle.state::<state::AppState>().notify_seen();""",
+        """                None => return,
+            }
+        }
+    });
+    // 崩溃残留补发（上次进程在标志置位后退出，server 侧仍显示未读）
+    handle.state::<state::AppState>().notify_seen();""",
         ("src-tauri", [CARGO, "test", "--lib", "--offline",
                        "r24_all_background_workers_wrap_panic", "--", "--test-threads=1"]),
     ),

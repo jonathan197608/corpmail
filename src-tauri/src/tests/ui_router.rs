@@ -845,6 +845,73 @@ fn unread_toggle_restores_full_list() {
 }
 
 #[test]
+fn r31_comment_drift_guards() {
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/router.rs"),
+    )
+    .expect("router.rs 可读");
+    // foreign_origin：注释曾把裸 localhost 列为自身来源，按注释补代码会
+    // 重引 R16 已修的跨源 POST 漏洞。剥实现外的注释断言口径。
+    let fo_at = src.find("fn foreign_origin").expect("foreign_origin 存在");
+    let doc_tail: String = src[..fo_at]
+        .lines()
+        .rev()
+        .take_while(|l| l.trim_start().starts_with("///"))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !doc_tail.contains("`localhost`") && !doc_tail.contains("`127.0.0.1`"),
+        "foreign_origin 注释不得把裸 localhost 说成应用自身：{doc_tail}"
+    );
+    let impl_body: String = src[fo_at..]
+        .lines()
+        .take(48)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        impl_body.contains("matches!(host, \"ui.localhost\" | \"tauri.localhost\")"),
+        "自身 host 判定必须恰好两个（不含裸 localhost）"
+    );
+    // clamp_page：注释上限须与实现 clamp(1, 10_000) 同口径。
+    let clamp_at = src.find("fn clamp_page").expect("clamp_page 存在");
+    let clamp_doc: String = src[..clamp_at]
+        .lines()
+        .rev()
+        .take_while(|l| l.trim_start().starts_with("///"))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!clamp_doc.contains("100000"), "clamp_page 注释上限应写 10000");
+    assert!(!clamp_doc.contains("10 万"), "clamp_page 注释上限应写 10000");
+    assert!(clamp_doc.contains("10000"), "clamp_page 注释须标明上限 10000");
+}
+
+#[test]
+fn r31_attachment_view_inlines_avif_and_rejects_non_whitelist_images() {
+    // R31：附件 view 端点与 /proxy/image 共用 mail::inline_image_mime 唯一真源。
+    // preview_kind_of 的白盒断言在 tests/mail.rs（同模块 use super::*）。
+    for mime in ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"] {
+        assert!(
+            mail::inline_image_mime(mime),
+            "{mime} 必须可内嵌（与附件 view 端点同口径）"
+        );
+    }
+    for mime in ["image/tiff", "image/x-icon", "image/svg+xml"] {
+        assert!(
+            !mail::inline_image_mime(mime),
+            "{mime} 不得内嵌（否则 view 端点拒绝但页面显示预览按钮 → 破图）"
+        );
+    }
+    // 大小写与参数（真实邮件头常带 charset）
+    assert!(mail::inline_image_mime("image/AVIF; charset=binary"));
+}
+
+#[test]
 fn attachment_view_serves_bytes_with_safe_mime() {
     let (state, dir) = temp_state("m5-preview");
     state

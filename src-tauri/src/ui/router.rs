@@ -593,7 +593,9 @@ pub fn route<A: Assets>(state: &AppState, assets: &A, req: &Req, tester: &dyn Co
 ///
 /// 判定口径刻意保守——只拒绝「明确是外部网页」的请求，避免误伤自定义协议：
 /// - `Origin` 为真实 http(s) 来源且主机不是应用自身（`ui.localhost` /
-///   `tauri.localhost` / `localhost`）→ 跨站。`null` 与缺失一律放行：
+///   `tauri.localhost`）→ 跨站。R31：本机回环地址不是应用自身，不得加入
+///   放行名单——放行本机任意服务等于开放跨源 POST（R16 已修）。
+///   `null` 与缺失一律放行：
 ///   WKWebView 对自定义协议的请求可能不带 Origin 或写 `null`，
 ///   把「不可判定」当成攻击会直接打挂整个应用
 /// - `Sec-Fetch-Site: cross-site` → 跨站（浏览器自填，页面脚本无法伪造）
@@ -2215,16 +2217,9 @@ fn proxy_image(state: &AppState, req: &Req) -> Resp {
 /// Content-Type 可能带 `; charset=...` 等参数：取 MIME 主体再比白名单。
 /// SVG 可执行脚本，明确排除（与附件预览 MIME 白名单同口径）。
 fn allowed_image_mime(ctype: &str) -> bool {
-    let mime = ctype
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        mime.as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif"
-    )
+    // R31：唯一真源在 mail::inline_image_mime，附件预览与远程图片代理
+    // 共用同一集合，杜绝三处白名单口径分叉导致的 avif/tiff/ico 破图。
+    mail::inline_image_mime(ctype)
 }
 
 fn proxy_error(status: u16, msg: &str) -> Resp {
@@ -3504,12 +3499,11 @@ fn attachment_view(state: &AppState, req: &Req) -> Resp {
             let mime = view.mime.trim().to_ascii_lowercase();
             let (content_type, inline) = if view.preview_kind == "text" {
                 ("text/plain; charset=utf-8".to_string(), true)
-            } else if view.preview_kind == "img"
-                && matches!(
-                    mime.as_str(),
-                    "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
-                )
-            {
+            } else if view.preview_kind == "img" && allowed_image_mime(&mime) {
+                // R31：与 /proxy/image 共用同一白名单。此前这里只放行 5 种，
+                // 而 preview_kind_of 对任何 image/*（除 svg）都判 img，且代理
+                // 路径已放行 avif——收到 avif/tiff 附件点击预览必破图。
+                // allowed_image_mime 含 avif、去参数、小写化并排除 SVG。
                 (mime, true)
             } else if view.preview_kind == "pdf" {
                 ("application/pdf".to_string(), true)
@@ -3984,7 +3978,7 @@ pub(super) fn frame_of(
 /// 详情页「返回列表」链接：原样还原进入前的过滤状态。
 /// 参数来自列表行链接（见 MainCtx.list_query）；未携带时按邮件所在 folder。
 /// 全部走白名单/夹取：q 需 urlencode（用户输入），folder 只放行已知值，
-/// 页码夹取到 1..=10 万防畸形查询串撑爆。
+/// 页码夹取到 1..=10000 防畸形查询串撑爆。
 /// 与 `list_query_of` 同口径，但请求本身没有查询串时返回空串。
 /// 撤销/重发/状态轮询并非列表入口：无上下文时凭空塞一个 `folder=draft`
 /// 会改变默认跳转 URL（原行为是 `/compose?draft_id=…`），也污染轮询地址。
@@ -4102,7 +4096,7 @@ fn rebuild_list_query(
     qs.join("&")
 }
 
-/// URL page 参数归一：非法 → 1，上限 100000。
+/// URL page 参数归一：非法 → 1，上限 10000。
 /// list_root（列表渲染）与 rebuild_list_query（上下文回填）共用同一口径
 ///（审计 I3）：此前列表侧只 max(1) 无上限，极端大页码会造成巨大 OFFSET
 /// 扫描，且与回填侧 clamp 后的页码往返不一致导致前后页跳动

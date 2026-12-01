@@ -130,6 +130,9 @@ describe('08 重装后向导沿用既有数据目录', () => {
     // 模板：下拉反映主链路「最终状态」——05 D1 新增的还在；06 F5c 删除的
     // 没有复活（采纳的是最终状态而非历史快照，与「欢迎使用」缺席同理）
     await goto('/compose')
+    // R31：waitBoot() 是负向断言，首帧可能是 /?folder=sent 旧 DOM；
+    // #tpl-select 未挂载时 opts=[]，not.toContain 恒真、toContain 假红。
+    await waitText('h1', '撰写新邮件')
     const opts = await browser.execute(() =>
       [...document.querySelectorAll('#tpl-select option')].map((o) => o.textContent.trim()),
     )

@@ -51,7 +51,8 @@ test('R30 06 spec 每处 waitBoot 后须有目标页特征守卫', () => {
     const spots = lines
         .map((line, i) => (line.includes('await waitBoot()') ? i : -1))
         .filter((i) => i >= 0);
-    assert.ok(spots.length >= 8, '06 spec 的 waitBoot 守卫点不得被删空');
+    // R31：旧阈值 >=8 而实际 14 处，删 6 处守卫仍全绿；改精确计数。
+    assert.equal(spots.length, 14, '06 spec 的 waitBoot 守卫点数量必须精确（防批量删除假绿）');
     for (const i of spots) {
         const after = lines.slice(i + 1, i + 4).join('\n');
         assert.match(
@@ -59,6 +60,47 @@ test('R30 06 spec 每处 waitBoot 后须有目标页特征守卫', () => {
             /waitText|waitPaneVisible|waitRows/,
             `第 ${i + 1} 行 waitBoot 后 3 行内必须有目标页守卫（实际：${after.trim()}）`,
         );
+    }
+});
+
+test('R31 README 与 build-windows.sh 的 windows clippy 参数集合须一致', () => {
+    const flags = (line) =>
+        ['--all-targets', '--offline', '--target', 'x86_64-pc-windows-gnu', '-D warnings']
+            .filter((f) => line.includes(f));
+    const readme = read('README.md')
+        .split('\n')
+        .find((l) => l.includes('x86_64-pc-windows-gnu') && l.includes('clippy'));
+    const script = read('scripts/build-windows.sh')
+        .split('\n')
+        .find((l) => l.trimStart().startsWith('cargo clippy') && l.includes('windows-gnu'));
+    assert.ok(readme, 'README 须有 windows clippy 门禁行');
+    assert.ok(script, 'build-windows.sh 须有 windows clippy 门禁行');
+    assert.deepEqual(flags(script), flags(readme),
+        '脚本与 README 的 clippy 参数集合必须一致（含 --offline）');
+});
+
+test('R31 95-migration 与 phase2/08 的 goto 后必须有目标页特征守卫', () => {
+    // waitBoot() 只断 #boot 不存在；ui:// 首帧可能是旧 DOM。这两处读 DOM
+    // 的断言主体是负向/空集（move?null、opts=[]），错页时恒真/假红。
+    const cases = [
+        ['e2e/specs/95-migration.spec.mjs', "await goto('/settings/storage')", "waitText('#settings-pane'", 1],
+        // 冻结期 /compose 走 migration_compose.html，h1 是「撰写邮件」
+        ['e2e/specs/95-migration.spec.mjs', "await goto('/compose')", "waitText('h1', '撰写邮件')", 1],
+        ['e2e/specs/phase2/08-reuse-adopt.spec.mjs', "await goto('/compose')", "waitText('h1', '撰写新邮件')", 1],
+    ];
+    for (const [file, gotoLine, guard, expected] of cases) {
+        const lines = read(file).split('\n');
+        const spots = lines
+            .map((line, i) => (line.trim() === gotoLine ? i : -1))
+            .filter((i) => i >= 0);
+        assert.equal(spots.length, expected, `${file} 的 ${gotoLine} 应恰好 ${expected} 处`);
+        for (const i of spots) {
+            const after = lines.slice(i + 1, i + 5).join('\n');
+            assert.ok(
+                after.includes(guard),
+                `${file}:${i + 1} 的 goto 后 4 行内必须出现 ${guard}（实际：${after.trim()}）`,
+            );
+        }
     }
 });
 

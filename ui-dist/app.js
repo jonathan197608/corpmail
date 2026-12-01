@@ -148,15 +148,21 @@ function mbxConfirmLeave(message, onLeave, okLabel, cancelLabel, onCancel) {
 // 取消同步路径，页面内模态确认后直接 issueRequest 发起请求——不再重走
 // 触发器（无防抖窗口、无死循环）。无 hx-confirm 的请求 question 为空、
 // 必须 什么都不做（preventDefault 会误拦所有请求）
+// --- R31 htmx confirm core START ---
 document.body.addEventListener('htmx:confirm', function (evt) {
     var question = evt.detail && evt.detail.question;
     if (!question) return;
     evt.preventDefault();
     var issue = evt.detail.issueRequest;
     mbxConfirmLeave(question, function () {
-        if (issue) issue();
+        // R31 P1：必须传 true 跳过 htmx 2.0.6 内置的 window.confirm。
+        // issueRequest(skip)=>he(...,!!skip)，内部 `if(a&&!k) confirm(a)`；
+        // 无参调用会让页面模态确认后再弹一次原生框（WKWebView 下恒 false
+        // 则请求被静默丢弃），5 处 hx-confirm 删除/清理入口全部失效。
+        if (issue) issue(true);
     }, '确定', '取消');
 });
+// --- R31 htmx confirm core END ---
 
 // 启动引导动画移除（M5：base.html 内联 #boot，脚本就绪即撤）
 (function removeBoot() {
@@ -1074,8 +1080,23 @@ function mbxRefreshList() {
 }
 // --- C15 list refresh core END ---
 
+// --- R31 side refresh core START ---
 // 侧栏（计数/高亮/状态条）定向刷新：folder 取侧栏当前高亮项，
 // 非列表页（详情/撰写/设置）也不会丢上下文
+// R31 P2：侧栏此前无代次守卫，两次并发刷新（后台收取完成 + 用户手动收取、
+// 连续读未读）响应交错时，旧快照的迟到响应会再次 outerHTML 覆盖新计数。
+// 用**独立**代次（勿复用 mbxRefreshSeq，否则侧栏递增会误伤在途列表刷新）。
+var mbxSideRefreshSeq = 0;
+var MBX_SIDE_SEQ_HEADER = 'X-CorpMail-Side-Seq';
+var mbxSideSwapGuardBound = false;
+function mbxSideBeforeSwap(evt) {
+    var d = evt.detail || {};
+    var cfg = d.requestConfig || {};
+    var headers = cfg.headers || {};
+    var seq = Number(headers[MBX_SIDE_SEQ_HEADER]
+        || headers[MBX_SIDE_SEQ_HEADER.toLowerCase()] || 0);
+    if (seq > 0 && seq !== mbxSideRefreshSeq) d.shouldSwap = false;
+}
 function mbxRefreshSide() {
     const on = document.querySelector('aside.side .folder.on');
     let folder = 'inbox';
@@ -1085,15 +1106,25 @@ function mbxRefreshSide() {
     }
     const side = document.querySelector('aside.side');
     if (side) {
+        if (!mbxSideSwapGuardBound && document.body && document.body.addEventListener) {
+            document.body.addEventListener('htmx:beforeSwap', mbxSideBeforeSwap);
+            mbxSideSwapGuardBound = true;
+        }
+        var my = ++mbxSideRefreshSeq;
+        var headers = {};
+        headers[MBX_SIDE_SEQ_HEADER] = String(my);
         // A11：htmx.ajax 返回 Promise，reject（网络/协议层失败）无兜底会成为
         // unhandledRejection——与 mbxRefreshList 同形补 toast
         htmx.ajax('GET', '/side/frame?folder=' + folder, {
-            target: 'aside.side', swap: 'outerHTML'
+            target: 'aside.side', swap: 'outerHTML', headers: headers
         }).catch(function () {
+            // 过期请求的失败不得覆盖新侧栏结果
+            if (my !== mbxSideRefreshSeq) return;
             if (typeof mbxToast === 'function') mbxToast('侧栏刷新失败', 'err', 6000);
         });
     }
 }
+// --- R31 side refresh core END ---
 
 // 后台收取完成：刷新当前页的动态区域（列表片段 + 侧栏计数），URL 与滚动位置不动
 function mbxOnFetchDone() {
