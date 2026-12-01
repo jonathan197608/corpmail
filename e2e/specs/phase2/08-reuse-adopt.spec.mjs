@@ -90,6 +90,11 @@ describe('08 重装后向导沿用既有数据目录', () => {
     const res = await submitSetupFormDirect()
     expect(res.redirect).toBe('/welcome/done')
     await goto('/welcome/done')
+    // R29：goto() 只调 waitBoot()（#boot 不存在即通过），ui:// 导航返回时首帧
+    // 可能仍是上一页残留 DOM——直接 getText 会读到向导表单，把「已直接沿用」
+    // 误判成缺失（实测阶段二 W2 偶发红）。与 03-settings E3 同口径，先等完成页
+    // 特征文案真正挂载再断言。
+    await waitText('body', '已直接沿用')
     const done = await $('body').getText()
     expect(done).toContain('已直接沿用')
     expect(done).toMatch(/已有 \d+ 封历史邮件/)
