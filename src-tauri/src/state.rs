@@ -192,6 +192,46 @@ impl Drop for SideEffectGuard {
     }
 }
 
+/// 在途 SMTP 投递计数 RAII（R33 P1）。
+///
+/// 发送 worker 是唯一持旧库独立连接、且投递不可幂等的写者：它在冻结前置
+/// 已越过出队检查点，`side_effect_inflight` 只计 HTTP 请求，覆盖不到它。
+/// guard 覆盖 `dispatch_one` 的 CAS→终态落库全程；迁移快照前必须等它归零，
+/// 否则快照里是 `sending/sent_at=NULL`，终态却写进旧库，重启自愈判 failed
+/// 后用户重发即二次投递。panic 由 worker 的 catch_unwind 截获，guard 仍在
+/// 闭包外正常 Drop。
+pub(crate) struct SendGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for SendGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 申请发送许可：冻结期先等解冻；置位计数后**二次确认**冻结位仍未置起。
+/// 二次确认发现冻结时必须先撤计数再等，否则迁移等计数归零、这里等解冻，
+/// 双方互锁直到迁移超时。返回 None = 进程正在退出，id 留 queued 待重启补发。
+fn acquire_send_slot(
+    flag: &std::sync::atomic::AtomicBool,
+    counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Option<SendGuard> {
+    loop {
+        if flag.load(std::sync::atomic::Ordering::SeqCst) {
+            eprintln!("[send] 迁移冻结中，邮件保持排队，解冻后继续派发");
+            if !wait_while_frozen(flag, crate::shutdown_requested) {
+                return None;
+            }
+        }
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = SendGuard(std::sync::Arc::clone(counter));
+        if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(guard);
+        }
+        // 置位与二次检查之间冻结被置起：撤计数先让迁移能继续，再等解冻重来
+        drop(guard);
+    }
+}
+
 /// 迁移冻结位的 RAII 复位（审计 A5）：构造即冻结，只有落盘成功后 `keep()`
 /// 才把冻结保留到重启；任何失败或 panic 展开都自动解冻，用户可原地重试。
 struct FreezeGuard<'a> {
@@ -368,6 +408,9 @@ pub struct AppState {
     /// R24 D4：已通过冻结判定、仍在执行的有副作用 HTTP 请求数。
     /// 迁移提交前必须等它归零，避免迟到写入落在旧库。
     side_effect_inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// R33 P1：已进入不可幂等 SMTP 投递、终态尚未落库的封数。
+    /// 迁移快照前必须等它归零，否则已投递邮件会被快照成 sending。
+    send_inflight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// 侧栏计数的上次成功值（读库失败时兜底，不清零；审计 R63）
     counts_cache: Mutex<Option<HashMap<&'static str, i64>>>,
     /// 迁移执行器（setup 注入；未注入 = 测试，start_migration 走同步）
@@ -447,6 +490,13 @@ const MIGRATION_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// R24 D4：等待已进入路由、但尚未完成的有副作用请求退场的上限。
 /// 与收件轮共用 30s：超过即放弃迁移，绝不带着未落定的写入做快照。
 const MIGRATION_HTTP_WAIT: std::time::Duration = MIGRATION_FETCH_WAIT;
+
+/// R33 P1：等待在途 SMTP 投递落定终态的上限。lettre 默认 60s 超时，
+/// 留 15s 余量给附件读取与终态写库；超时即放弃迁移，不带 sending 快照。
+const MIGRATION_SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(75);
+
+/// R33 P1：在途发送未落定时放弃迁移（此时快照会丢投递终态）
+pub const MIGRATION_SEND_BUSY_MSG: &str = "有邮件正在发送，请等发送完成后再迁移";
 
 /// 切库前等待旧发送 worker 退出的上限（R16）：慢速 SMTP 发送可能超过它，
 /// 超时留痕继续切换（旧 worker 此后写旧库文件，重启由补发扫描自愈）
@@ -685,6 +735,7 @@ impl AppState {
             password_write: Mutex::new(()),
             migration_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(boot_freeze)),
             side_effect_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            send_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             counts_cache: Mutex::new(None),
             migration_executor: Mutex::new(None),
             migration_in_progress: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(boot_freeze)),
@@ -817,6 +868,13 @@ impl AppState {
         {
             return Err(MIGRATION_CANCELLED_MSG.into());
         }
+        // R33 P1：发送 worker 持旧库独立连接、SMTP 投递不可幂等，且不受
+        // side_effect_inflight/fetch 两道 fence 覆盖。等它把终态写进旧库后再
+        // 快照，新库才不会停在 sending/sent_at=NULL（重启被误判 failed 后
+        // 用户重发即二次投递）。超时宁可放弃本次迁移。
+        if !self.wait_send_idle(MIGRATION_SEND_WAIT) {
+            return Err(MIGRATION_SEND_BUSY_MSG.into());
+        }
         // 落盘失败由 FreezeGuard 自动解冻，调用方只需透传错误
         self.migrate_snapshot(&cur, &dest_path, Some(cb))?;
         // 落盘已完成、指针已写：冻结必须保留到重启（R2）
@@ -872,6 +930,35 @@ impl AppState {
     pub fn side_effect_inflight(&self) -> usize {
         self.side_effect_inflight
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// R33 P1：登记一封进入投递阶段（仅供单测观测计数）；worker 用
+    /// `acquire_send_slot` 以保证「置位后二次查冻结」的原子性口径。
+    #[cfg(test)]
+    pub fn enter_send(&self) -> SendGuard {
+        self.send_inflight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SendGuard(std::sync::Arc::clone(&self.send_inflight))
+    }
+
+    /// 当前在途投递封数（测试可观测）
+    pub fn send_inflight(&self) -> usize {
+        self.send_inflight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// R33 P1：等所有在途投递落定终态；false = 超时，调用方须放弃迁移
+    pub(crate) fn wait_send_idle(&self, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            if self.send_inflight() == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 
     /// 迁移冻结期判定（路由/send worker/fetch 共用）。
@@ -981,16 +1068,12 @@ impl AppState {
             exec(dest)
         })();
         if let Err(e) = started {
-            // 启动失败：通常立即复位，用户可原地重试。
-            // 独立复审 P2：若已有写请求在途（入口冻结放行后才登记），先保持冻结
-            // 到它们退场再复位，避免解冻后新旧写入交错；最多等一次 HTTP 上限。
+            // R33 P2：启动失败发生在快照之前，新旧库从未交错；在途 HTTP 请求
+            // 写的仍是当前库，无需延迟冻结。延迟清 `in_progress` 会让重试入口
+            // （942 行）误报「正在进行中」，最长挡一个 MIGRATION_HTTP_WAIT。
+            // 两个标志立即一起复位，用户拿到真实失败原因后可原地重试。
             self.migration_committed
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            let deferred = self.side_effect_inflight() > 0;
-            if deferred {
-                self.release_failed_start_when_idle();
-                return Err(format!("{e}（有请求尚未完成，冻结稍后自动解除）"));
-            }
             self.migration_pending
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             self.mark_migration_finished();
@@ -1013,26 +1096,6 @@ impl AppState {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-    }
-
-    /// 迁移启动失败且有写请求在途：等它们退场后再清冻结/进行中标志。
-    /// 不占调用线程（协议回调须秒回），超时也强制复位避免永久只读。
-    fn release_failed_start_when_idle(&self) {
-        let pending = std::sync::Arc::clone(&self.migration_pending);
-        let running = std::sync::Arc::clone(&self.migration_in_progress);
-        let inflight = std::sync::Arc::clone(&self.side_effect_inflight);
-        let _ = std::thread::Builder::new()
-            .name("corpmail-migration-abort".into())
-            .spawn(move || {
-                let deadline = std::time::Instant::now() + MIGRATION_HTTP_WAIT;
-                while inflight.load(std::sync::atomic::Ordering::SeqCst) > 0
-                    && std::time::Instant::now() < deadline
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                pending.store(false, std::sync::atomic::Ordering::SeqCst);
-                running.store(false, std::sync::atomic::Ordering::SeqCst);
-            });
     }
 
     /// R24 D4：等待已进入路由的写请求退场。冻结入口判定与快照落盘之间存在
@@ -2157,6 +2220,8 @@ impl AppState {
         let key_file = self.key_file();
         // 迁移冻结位（R2）：冻结期间不派发，邮件留在 queued 由重启后的补发扫描接手
         let migration_flag = std::sync::Arc::clone(&self.migration_pending);
+        // R33 P1：在途投递计数，迁移落盘前等它归零
+        let send_inflight = std::sync::Arc::clone(&self.send_inflight);
         let (tx, rx) = std::sync::mpsc::channel::<i64>();
         // 退出确认位（R16）：worker 线程退出时置位，stop_send_worker 据此等待
         let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2188,18 +2253,16 @@ impl AppState {
             .unwrap_or_default();
         std::thread::spawn(move || {
             for id in rx {
-                // 迁移冻结（R2 / 复查四 P2-1）：已取出的 id 必须保留到解冻后继续，
-                // 旧实现 `continue` 会永久丢掉 channel 中的 id（DB 仍 queued），
-                // 迁移失败解冻后只能等重启补发。
-                if migration_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    eprintln!("[send] 迁移冻结中，邮件 {id} 保持排队，解冻后继续派发");
-                    // 复查五 P1-3：成功迁移的冻结是永久态，必须同时看退出位；
-                    // 返回 false = 正在退出，直接收手（id 留 queued，重启补发）
-                    if !wait_while_frozen(&migration_flag, crate::shutdown_requested) {
-                        exited.store(true, std::sync::atomic::Ordering::Release);
-                        return;
-                    }
-                }
+                // 迁移冻结（R2 / 复查四 P2-1）+ R33 P1 在途登记：
+                // 冻结期等解冻而不丢 id；置位计数后再查一次冻结位，防止
+                // 「出队检查通过 → 冻结置位 → 开始投递」窗口让迁移快照
+                // 带走 sending 终态。guard 覆盖 dispatch_one 与 panic 落定，
+                // 迁移 VACUUM INTO 前必须等它归零。
+                let Some(_send_guard) = acquire_send_slot(migration_flag.as_ref(), &send_inflight)
+                else {
+                    exited.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                };
                 // 发送参数快照：每封派发前重读配置（corpmail.toml；改动即时生效，
                 // 不落库——验收拍板简化）
                 let smtp = {

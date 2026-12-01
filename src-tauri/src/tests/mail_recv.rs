@@ -1422,6 +1422,68 @@ fn r24_inline_cid_images_replaces_img_src_with_data_url() {
 }
 
 #[test]
+fn r33_cid_inline_uses_real_mime_and_skips_non_whitelisted() {
+    // R33 P2：内联图 MIME 必须与 inline_image_mime 白名单同口径。旧实现
+    // 把 avif/bmp 硬编码成 image/jpeg（必破图），svg 也被当图内联（XSS 面）。
+    let raw = concat!(
+        "From: a@x.cn\r\nTo: b@y.cn\r\nSubject: cid-mime\r\n",
+        "Content-Type: multipart/related; boundary=\"B\"\r\n\r\n",
+        "--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "<img src=\"cid:avif@x\"><img src=\"cid:bmp@x\"><img src=\"cid:svg@x\">\r\n",
+        "--B\r\nContent-Type: image/avif\r\nContent-ID: <avif@x>\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAAA\r\n",
+        "--B\r\nContent-Type: image/bmp\r\nContent-ID: <bmp@x>\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAAA\r\n",
+        "--B\r\nContent-Type: image/svg+xml\r\nContent-ID: <svg@x>\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAAAA\r\n",
+        "--B--\r\n"
+    );
+    let mail = mailparse::parse_mail(raw.as_bytes()).unwrap();
+    let html = r#"<img src="cid:avif@x"><img src="cid:bmp@x"><img src="cid:svg@x">"#;
+    let out = inline_cid_images(html, &mail);
+    assert!(out.contains("data:image/avif;base64,"), "AVIF 用真实 MIME：{out}");
+    assert!(out.contains("data:image/bmp;base64,"), "BMP 用真实 MIME：{out}");
+    assert!(!out.contains("image/jpeg"), "不得再硬编码 JPEG：{out}");
+    assert!(out.contains("cid:svg@x"), "非白名单类型保留 cid 引用：{out}");
+    // 端到端：parse_incoming 必须调用同一 helper
+    let parsed = parse_incoming(1, 2, false, Some(1), raw.as_bytes()).unwrap();
+    let body = parsed.body_html.unwrap_or_default();
+    assert!(body.contains("data:image/avif;base64,"), "收件解析后的 AVIF 必须内联：{body}");
+}
+
+#[test]
+fn r33_cid_inline_accepts_uppercase_and_unquoted_src() {
+    // R33 P2：HTML 属性名大小写不敏感、属性值可无引号；旧实现的字面
+    // `src="cid:x"` 匹配对这两种合法写法零命中，WebView 里直接破图。
+    let raw = concat!(
+        "From: a@x.cn\r\nTo: b@y.cn\r\nSubject: cid-src\r\n",
+        "Content-Type: multipart/related; boundary=\"B\"\r\n\r\n",
+        "--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "<img src=\"cid:logo@x\">\r\n",
+        "--B\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "iVBORw0KGgo=\r\n",
+        "--B--\r\n"
+    );
+    let mail = mailparse::parse_mail(raw.as_bytes()).unwrap();
+    for html in [
+        r#"<IMG SRC="cid:logo@x">"#,
+        r#"<img src=cid:logo@x>"#,
+        r#"<img src='cid:logo@x' alt="x">"#,
+        r#"<img alt="x" SRC = cid:logo@x />"#,
+    ] {
+        let out = inline_cid_images(html, &mail);
+        assert!(
+            out.contains("data:image/png;base64,") && !out.contains("cid:logo@x"),
+            "合法 src 写法必须内联：{html} → {out}"
+        );
+    }
+    // 只改 img 标签，正文里出现的同形文本不动
+    let plain = r#"<p>src=cid:logo@x</p>"#;
+    assert_eq!(inline_cid_images(plain, &mail), plain, "不得改正文普通文本");
+}
+
+#[test]
 fn r24_cid_inline_keeps_raw_bytes_when_transfer_encoding_broken() {
     // 独立复审 P2：传输编码损坏时 unwrap_or_default() 会把内嵌图静默丢弃。
     // 与正文同口径保留未解码原始字节，至少让 <img> 有内容可显示。

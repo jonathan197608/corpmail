@@ -3132,7 +3132,7 @@ fn compose_send(state: &AppState, req: &Req) -> Resp {
                 // R20 P2：CAS miss 表示另一路已把草稿入队/发出。旧实现只 eprintln，
                 // 界面照常跳列表且无 just_sent——用户既看不到撤销入口，也不知道
                 // 邮件其实已在发送流程中。回详情页给固定文案，与 undo_send 同口径。
-                Ok(None) => return send_cas_miss_redirect(id),
+                Ok(None) => return send_cas_miss_redirect(id, &ctx_qs),
                 Err(err) => {
                     eprintln!("[compose] 撤销窗口写入失败：{err}");
                     return compose_retry_redirect(
@@ -3273,11 +3273,14 @@ fn redirect_compose(draft_id: i64, error: &str, ctx_qs: &str) -> Resp {
 /// 但一段都不给才是真丢。
 /// R20 P2：发送确认 CAS miss（另一路已入队/发出）→ 回详情页固定文案提示。
 /// 文案不得带原始状态或 SQLite 错误（与 email_undo_send 同口径）。
-fn send_cas_miss_redirect(id: i64) -> Resp {
-    Resp::hx_redirect(&format!(
+/// R33 P2：与相邻分支同口径透传列表上下文，避免带筛选/页码进入撰写页后
+/// 回详情页丢掉 unread/q/page，用户「返回列表」时阅读位置全丢。
+fn send_cas_miss_redirect(id: i64, ctx_qs: &str) -> Resp {
+    let url = format!(
         "/emails/{id}?error={}",
         urlencode("发送已开始，请在发件箱确认（本次未能设置撤销窗口）")
-    ))
+    );
+    Resp::hx_redirect(&append_list_query(&url, ctx_qs))
 }
 
 fn compose_retry_redirect(

@@ -34,8 +34,12 @@ MUTATIONS = {
     # P1：redirect_compose 丢 ctx_qs → 回撰写页确认时筛选页码全丢
     "unavailable_redirect_drop_ctx": (
         "src-tauri/src/ui/router.rs",
-        """    Resp::hx_redirect(&append_list_query(&url, ctx_qs))""",
-        """    Resp::hx_redirect(&url)""",
+        """fn redirect_compose(draft_id: i64, error: &str, ctx_qs: &str) -> Resp {
+    let url = format!("/compose?draft_id={draft_id}&error={}", urlencode(error));
+    Resp::hx_redirect(&append_list_query(&url, ctx_qs))""",
+        """fn redirect_compose(draft_id: i64, error: &str, ctx_qs: &str) -> Resp {
+    let url = format!("/compose?draft_id={draft_id}&error={}", urlencode(error));
+    Resp::hx_redirect(&url)""",
         rust_test("r32_unavailable_attachment_redirect_keeps_list_context"),
     ),
     # P2：continuation 解码不接入调用链 → 双写回退名占位

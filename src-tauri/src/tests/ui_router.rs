@@ -12190,7 +12190,9 @@ fn r16_list_query_keeps_per_one_and_drops_default_ten() {
 /// 单测无法稳定注入，故用「纯函数行为 + 调用点源码护栏」两段钉死。
 #[test]
 fn r20_compose_send_cas_miss_shows_fixed_feedback() {
-    let resp = send_cas_miss_redirect(42);
+    // R33 P2：ctx_qs 已由 form_list_query 白名单过滤，CAS miss 必须原样透传
+    let ctx = "folder=inbox&unread=1&page=3&q=%E6%8A%A5%E5%91%8A";
+    let resp = send_cas_miss_redirect(42, ctx);
     let redirect = resp
         .extra_headers
         .iter()
@@ -12215,6 +12217,9 @@ fn r20_compose_send_cas_miss_shows_fixed_feedback() {
         !redirect.contains("SQLITE") && !redirect.contains("BUSY"),
         "内部错误只记日志，不得回显：{redirect}"
     );
+    for part in ["folder=inbox", "unread=1", "page=3", "q=%E6%8A%A5%E5%91%8A"] {
+        assert!(redirect.contains(part), "CAS miss 必须保留列表上下文 {part}：{redirect}");
+    }
 
     let src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -12227,8 +12232,8 @@ fn r20_compose_send_cas_miss_shows_fixed_feedback() {
     let end = src[at..].find("\n            }\n").expect("match 右边界");
     let body = &src[at..at + end];
     assert!(
-        body.contains("Ok(None) => return send_cas_miss_redirect(id)"),
-        "CAS miss 分支必须回显固定文案，不能只 eprintln：{body}"
+        body.contains("Ok(None) => return send_cas_miss_redirect(id, &ctx_qs)"),
+        "CAS miss 分支必须回显固定文案并透传列表上下文：{body}"
     );
 }
 

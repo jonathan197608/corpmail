@@ -1127,7 +1127,7 @@ fn raw_header_block(raw: &[u8]) -> String {
 /// cid: URL（正文其它位置的字符串不动）；data URL 经 `sanitize_html` 白名单放行。
 /// 无匹配/无 Content-ID 时原样返回，零开销。
 fn inline_cid_images(html: &str, mail: &mailparse::ParsedMail) -> String {
-    if !html.contains("cid:") {
+    if !html.to_ascii_lowercase().contains("cid:") {
         return html.to_string();
     }
     let mut ids: Vec<(String, String)> = Vec::new(); // (content-id 去尖括号, data URL)
@@ -1137,12 +1137,102 @@ fn inline_cid_images(html: &str, mail: &mailparse::ParsedMail) -> String {
     }
     let mut out = html.to_string();
     for (cid, data_url) in ids {
-        for quoted in ['"', '\''] {
-            let needle = format!("src={quoted}cid:{cid}{quoted}");
-            let replacement = format!("src={quoted}{data_url}{quoted}");
-            out = out.replace(&needle, &replacement);
-        }
+        out = replace_cid_src(&out, &cid, &data_url);
     }
+    out
+}
+
+/// R33 P2：只在 `<img>` 起始标签内改写 `src` 属性，属性名大小写不敏感、
+/// 属性值支持双引号/单引号/无引号三种合法 HTML 写法。旧实现全文字面替换
+/// `src="cid:x"`，遇到 `SRC="cid:x"` 或 `src=cid:x` 零命中导致破图。
+fn replace_cid_src(html: &str, cid: &str, data_url: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len() + data_url.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("<img") {
+        let tag_start = cursor + rel;
+        let after = tag_start + 4;
+        // 排除 `<images` 之类的普通文本/非 img 标签
+        if after < lower.len()
+            && !matches!(
+                lower.as_bytes()[after],
+                b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'
+            )
+        {
+            cursor = after;
+            continue;
+        }
+        let tag_end = lower[after..]
+            .find('>')
+            .map(|p| after + p + 1)
+            .unwrap_or(lower.len());
+        out.push_str(&html[cursor..tag_start]);
+        out.push_str(&replace_src_in_tag(
+            &html[tag_start..tag_end],
+            &lower[tag_start..tag_end],
+            cid,
+            data_url,
+        ));
+        cursor = tag_end;
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
+/// 在单个 `<img>` 标签内替换属性值恰好为 `cid:<cid>` 的 src
+fn replace_src_in_tag(tag: &str, lower: &str, cid: &str, data_url: &str) -> String {
+    let needle = format!("cid:{cid}");
+    let needle = needle.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut out = String::with_capacity(tag.len() + data_url.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i + 3 <= b.len() {
+        let boundary = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\r' | b'\n');
+        if boundary && &lower[i..i + 3] == "src" {
+            let mut j = i + 3;
+            while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'=' {
+                j += 1;
+                while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                let (val_start, val_end) = if j < b.len() && matches!(b[j], b'"' | b'\'') {
+                    let quote = b[j] as char;
+                    let start = j + 1;
+                    match lower[start..].find(quote) {
+                        Some(p) => (start, start + p),
+                        None => {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    let start = j;
+                    let mut end = start;
+                    while end < b.len()
+                        && !matches!(b[end], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+                    {
+                        end += 1;
+                    }
+                    (start, end)
+                };
+                if val_end > val_start
+                    && lower[val_start..val_end].trim().eq_ignore_ascii_case(&needle)
+                {
+                    out.push_str(&tag[copied..val_start]);
+                    out.push_str(data_url);
+                    copied = val_end;
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&tag[copied..]);
     out
 }
 
@@ -1172,19 +1262,16 @@ fn collect_cid_parts(mail: &mailparse::ParsedMail, out: &mut Vec<(String, String
                 }
             };
             if !bytes.is_empty() {
-                let mime = mail.ctype.mimetype.to_ascii_lowercase();
-                let ctype = if mime.contains("png") {
-                    "image/png"
-                } else if mime.contains("gif") {
-                    "image/gif"
-                } else if mime.contains("webp") {
-                    "image/webp"
-                } else {
-                    "image/jpeg"
-                };
-                use base64::Engine;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                out.push((cid, format!("data:{ctype};base64,{b64}")));
+                // R33 P2：MIME 必须与附件 view / proxy/image 的唯一白名单同口径。
+                // 旧实现把 png/gif/webp 之外的类型一律标成 image/jpeg，R31
+                // 新增支持的 bmp/avif 内嵌图必破；svg/tiff 等非白名单类型
+                // 不生成 data URL（避免脚本执行与错误解码），保留 cid 引用。
+                let mime = mail.ctype.mimetype.trim().to_ascii_lowercase();
+                if crate::mail::inline_image_mime(&mime) {
+                    use base64::Engine;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    out.push((cid, format!("data:{mime};base64,{b64}")));
+                }
             }
         }
         return;

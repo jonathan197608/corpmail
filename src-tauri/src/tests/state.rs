@@ -2693,13 +2693,30 @@ fn p44_wait_while_frozen_resumes_after_thaw_and_send_worker_uses_it() {
     );
     assert!(stuck.load(std::sync::atomic::Ordering::SeqCst), "中止不应改动冻结位");
 
-    const STATE_SRC: &str = include_str!("../state.rs");
-    let start = STATE_SRC.find("std::thread::spawn(move || {\n            for id in rx").unwrap();
-    let body = &STATE_SRC[start..];
+    // R33 P1：冻结等待逻辑抽进 acquire_send_slot；worker 必须调用它，
+    // 且它必须把退出判据传给 wait_while_frozen（否则成功迁移后永久 sleep）。
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/state.rs"
+    ))
+    .expect("state.rs 必须可读");
+    let start = src.find("std::thread::spawn(move || {\n            for id in rx").unwrap();
+    let body = &src[start..];
     let body = &body[..body.find("\n        })").unwrap_or(body.len())];
     assert!(
-        body.contains("wait_while_frozen(&migration_flag, crate::shutdown_requested)"),
-        "send worker 冻结分支必须同时传入退出判据，避免成功迁移后永久 sleep"
+        body.contains("acquire_send_slot(migration_flag.as_ref(), &send_inflight)"),
+        "send worker 必须经 acquire_send_slot 登记在途投递并二次查冻结"
+    );
+    let helper = src
+        .split("fn acquire_send_slot(")
+        .nth(1)
+        .expect("acquire_send_slot 必须存在")
+        .split("/// 迁移冻结位的 RAII 复位")
+        .next()
+        .expect("helper 函数体必须闭合");
+    assert!(
+        helper.contains("wait_while_frozen(flag, crate::shutdown_requested)"),
+        "冻结等待必须同时传入退出判据，避免成功迁移后永久 sleep"
     );
 }
 
@@ -3206,10 +3223,10 @@ fn r27_finish_bootstrap_clears_stale_migration_fetch_error() {
 }
 
 #[test]
-fn r24_failed_migration_start_defers_unfreeze_until_writes_drain() {
-    // 独立复审 P2：启动失败若立即解冻，已在途的写请求会与新一轮写入交错。
-    // 有在途请求时先保持冻结，退场后再自动复位。
-    let base = temp_dir("r24-start-fail-drain");
+fn r33_failed_migration_start_releases_immediately_for_retry() {
+    // R33 P2：失败发生在快照之前，新旧库从未交错；在途 HTTP 请求写的仍是
+    // 当前库，延迟冻结只会让重试误报「正在进行中」。两标志必须立即复位。
+    let base = temp_dir("r33-start-fail-retry");
     let anchor = base.join("anchor");
     let dest = base.join("moved");
     std::fs::create_dir_all(&anchor).unwrap();
@@ -3221,24 +3238,127 @@ fn r24_failed_migration_start_defers_unfreeze_until_writes_drain() {
     let err = state
         .start_migration(dest.to_str().unwrap())
         .expect_err("executor 失败必须回传");
-    assert!(err.contains("自动解除"), "需告知用户稍后自动恢复：{err}");
-    assert!(
-        state.migration_pending() && state.migration_in_progress(),
-        "在途写请求未退场前不得解冻"
-    );
-    drop(in_flight);
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while (state.migration_pending() || state.migration_in_progress())
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    assert_eq!(err, "模拟启动失败", "必须回传真实原因：{err}");
     assert!(
         !state.migration_pending() && !state.migration_in_progress(),
-        "请求退场后必须自动解冻"
+        "启动失败必须立即释放两个标志"
     );
+    assert_eq!(state.migration_phase(), MigrationPhase::Idle);
+
+    // 重试立刻拿到真实失败原因，不得被 MIGRATION_RUNNING_MSG 误挡
+    let retry = state
+        .start_migration(dest.to_str().unwrap())
+        .expect_err("重试仍应失败");
+    assert_eq!(retry, "模拟启动失败", "重试不得误报进行中：{retry}");
+    drop(in_flight);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn r33_send_inflight_gate_blocks_snapshot_until_drained() {
+    // R33 P1：guard 计数必须覆盖 dispatch 全程；等待超时必须 false，
+    // 归零后必须立刻放行，迁移才不会带着 sending 状态做快照。
+    let dir = temp_dir("r33-send-inflight-gate");
+    let state = AppState::open(&dir);
+    assert_eq!(state.send_inflight(), 0);
+    let guard = state.enter_send();
+    assert_eq!(state.send_inflight(), 1);
+    assert!(
+        !state.wait_send_idle(std::time::Duration::from_millis(80)),
+        "投递未落定时必须超时放弃迁移"
+    );
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(guard);
+        });
+        assert!(
+            state.wait_send_idle(std::time::Duration::from_secs(2)),
+            "终态落库后必须立即放行"
+        );
+    });
+    assert_eq!(state.send_inflight(), 0, "guard Drop 必须归还计数");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r33_acquire_send_slot_waits_unfreeze_then_counts() {
+    // R33 P1：worker 置位计数后必须二次查冻结，且冻结期不丢 id。
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unfreeze = {
+        let flag = std::sync::Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    let started = std::time::Instant::now();
+    let guard = acquire_send_slot(flag.as_ref(), &counter).expect("解冻后必须拿到许可");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(100),
+        "冻结期必须等待而不是直接派发"
+    );
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    unfreeze.join().unwrap();
+    drop(guard);
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn r33_send_worker_uses_inflight_slot() {
+    // R33 P1：worker 必须走 acquire_send_slot（置位+二次查冻结），否则
+    // migrate_impl 等 send_inflight 的护栏形同虚设。运行期无法注入
+    // RealSender，用源码护栏钉死调用点唯一性。
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/state.rs"
+    ))
+    .expect("state.rs 必须可读");
+    let body = src
+        .split("pub fn start_send_worker")
+        .nth(1)
+        .expect("start_send_worker 必须存在")
+        .split("pub fn enqueue_send")
+        .next()
+        .expect("worker 函数体必须闭合");
+    assert_eq!(
+        body.matches("acquire_send_slot(").count(),
+        1,
+        "worker 必须且只能通过 acquire_send_slot 进入投递"
+    );
+    assert_eq!(
+        body.matches("_send_guard").count(),
+        1,
+        "guard 必须覆盖 dispatch_one 全程"
+    );
+}
+
+#[test]
+fn r33_migrate_impl_waits_send_before_snapshot() {
+    // R33 P1 静态护栏：等待必须在 VACUUM 快照之前，且只出现一次。
+    // 运行期可观测的 wait_send_idle 行为已由上一用例覆盖；这里钉死调用点，
+    // 避免后续重构把等待挪到快照之后（那时测试全绿但竞态已回归）。
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/state.rs"
+    ))
+    .expect("state.rs 必须可读");
+    let body = src
+        .split("fn migrate_impl(")
+        .nth(1)
+        .expect("migrate_impl 必须存在")
+        .split("pub fn finish_bootstrap")
+        .next()
+        .expect("migrate_impl 函数体必须闭合");
+    let wait_at = body.find("wait_send_idle(").expect("必须等待在途发送");
+    let snap_at = body.find("migrate_snapshot(").expect("必须存在快照");
+    assert!(wait_at < snap_at, "等待必须在快照之前");
+    assert_eq!(
+        body.matches("wait_send_idle(").count(),
+        1,
+        "等待调用点必须唯一"
+    );
 }
 
 #[test]
