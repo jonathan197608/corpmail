@@ -24,6 +24,18 @@ import {
 //      关闭 = 再点同一项；图标全面 SVG 化（筛选/收取按钮等）
 const subjectOf = async (row) => row.$('.mr-subject').getText()
 
+// R36：ui:// 整页导航首帧可能仍是旧 DOM，waitBoot()+waitMailRows() 只证明
+// 「有行」，不证明排序已换入；B7 曾读到上一页 date_desc 首行「会议纪要」。
+async function waitSort(value) {
+  await browser.waitUntil(async () => {
+    try {
+      return (await $('select[name="sort"]').getValue()) === value
+    } catch (_e) {
+      return false
+    }
+  }, { timeout: 20000, timeoutMsg: `列表排序未切到 ${value}` })
+}
+
 /** 列表顶栏 ⋯ 菜单里点一项（会整页导航） */
 async function clickListMenu(text) {
   await openSplit('.tb-more [data-split-toggle]')
@@ -98,12 +110,14 @@ describe('04 列表筛选与批量操作', () => {
   it('B7 排序：date_asc 首行为最早邮件，subject_asc 首行为「会议纪要」', async () => {
     await goto('/?sort=date_asc')
     await waitBoot()
+    await waitSort('date_asc') // R36：等目标排序真换入，别读旧 DOM
     await waitMailRows() // T4：断首行前等行挂载
     expect(await subjectOf(await $$('.mail-row')[0])).toContain('欢迎使用')
     await shot('列表-最早优先')
 
     await goto('/?sort=subject_asc')
     await waitBoot()
+    await waitSort('subject_asc') // R36
     await waitMailRows() // T4
     expect(await subjectOf(await $$('.mail-row')[0])).toContain('会议纪要')
     await shot('列表-按主题排序')

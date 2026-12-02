@@ -1522,6 +1522,31 @@ fn r35_save_all_attachments_does_not_follow_dangling_symlink() {
     cleanup(&dir);
 }
 
+/// R36：目录内去重名与 guard 之间仍可能被竞态换成软链；写入必须 O_EXCL。
+#[test]
+fn r36_save_all_attachments_uses_create_new() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/mail/mod.rs"
+    ))
+    .expect("mail/mod.rs 可读");
+    let body = src
+        .split("pub fn save_all_attachments(")
+        .nth(1)
+        .expect("save_all_attachments 必须存在")
+        .split("/// 目录内去重名")
+        .next()
+        .expect("函数体必须闭合");
+    assert!(
+        body.contains(".create_new(true)"),
+        "批量另存必须与附件入库同口径原子创建，避免 guard 后 TOCTOU 覆盖"
+    );
+    assert!(
+        !body.contains("std::fs::write(&target"),
+        "不得退回会跟随软链的 std::fs::write：{body}"
+    );
+}
+
 /// A4 全部另存：目录不存在 / 无附件 的错误路径
 #[test]
 fn save_all_attachments_rejects_missing_dir_and_empty_mail() {

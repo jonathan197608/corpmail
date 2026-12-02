@@ -1701,7 +1701,7 @@ function mbxExtractOversizedInlineImages(html) {
         if (approxBytes < MBX_INLINE_IMG_LIMIT) return tag;
         var ext = (m[1].split('/')[1] || 'png').split('+')[0];
         converted.push({ name: 'image.' + ext, mime: m[1], data: payload });
-        return '<p>〔图片超过 2MB，已转为附件：image.' + ext + '〕</p>';
+        return mbxInlinePlaceholder('image.' + ext);
     });
     return { html: out, converted: converted, original: html };
 }
@@ -1751,6 +1751,56 @@ function mbxInlineWriteSucceeded(xhr) {
     }
 }
 
+function mbxInlinePlaceholder(name) {
+    return '<p>〔图片超过 2MB，已转为附件：' + name + '〕</p>';
+}
+
+// R36：只替换「本次已成功落为附件」的那几张图，保留请求在途期间的新文字/新图。
+// 旧实现的 `getHtml() !== original → 整段跳过` 会让原图留在编辑器里，autosave
+// 的 changed 补发再次把它当 inline_images 上传，同一张图重复落附件。
+function mbxDropKnownInlineImages(html, converted) {
+    var out = html;
+    for (var i = 0; i < converted.length; i++) {
+        var marker = ('data:' + converted[i].mime + ';base64,' + converted[i].data).toLowerCase();
+        var lower = out.toLowerCase();
+        var cursor = 0;
+        var rebuilt = '';
+        while (cursor < out.length) {
+            var rel = lower.indexOf('<img', cursor);
+            if (rel < 0) break;
+            // 与 Rust 侧 replace_cid_src 同口径：跳过引号内的 '>'
+            var quote = '';
+            var end = -1;
+            for (var j = rel + 4; j < lower.length; j++) {
+                var ch = lower.charAt(j);
+                if (quote) {
+                    if (ch === quote) quote = '';
+                } else if (ch === '"' || ch === "'") {
+                    quote = ch;
+                } else if (ch === '>') {
+                    end = j + 1;
+                    break;
+                }
+            }
+            if (end < 0) {
+                rebuilt += out.slice(cursor);
+                cursor = out.length;
+                break;
+            }
+            var tag = out.slice(rel, end);
+            if (tag.toLowerCase().indexOf(marker) >= 0) {
+                rebuilt += out.slice(cursor, rel) + mbxInlinePlaceholder(converted[i].name);
+            } else {
+                rebuilt += out.slice(cursor, end);
+            }
+            cursor = end;
+        }
+        rebuilt += out.slice(cursor);
+        out = rebuilt;
+    }
+    return out;
+}
+
 function mbxApplyInlinePreparation(ev) {
     var detail = ev.detail || {};
     var form = mbxComposeForm(detail.elt);
@@ -1764,10 +1814,10 @@ function mbxApplyInlinePreparation(ev) {
     // 取消/后端失败都没落附件，必须保留原图；只有真实成功响应才替换编辑器。
     if (!mbxInlineWriteSucceeded(detail.xhr)) return;
     if (!entry.prepared.converted.length || !mbxEditor) return;
-    // 请求在途期间用户又改了正文：保留新编辑，宁可留原图也不覆盖。
-    if (typeof mbxEditor.getHtml === 'function'
-        && mbxEditor.getHtml() !== entry.prepared.original) return;
-    mbxEditor.setHtml(entry.prepared.html);
+    var current = mbxEditor.getHtml();
+    // 只把本次已落为附件的原图换成占位；在途新文字/新图原样保留。
+    var next = mbxDropKnownInlineImages(current, entry.prepared.converted);
+    if (next !== current) mbxEditor.setHtml(next);
     var note = document.querySelector('.compose-note-inline') || document.createElement('div');
     note.className = 'compose-note ok compose-note-inline';
     note.innerHTML = MBX_IC.check + ' ' + entry.prepared.converted.length + ' 张超过 2MB 的内嵌图片已转为附件';

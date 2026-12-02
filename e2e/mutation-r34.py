@@ -113,10 +113,15 @@ def main():
         path.write_text(original.replace(old, new, 1), encoding="utf-8")
         print(f"[mutate] {name}: 已改 {rel}")
         result = subprocess.run(argv, cwd=ROOT / cwd, capture_output=True, text=True)
+        output = result.stdout + result.stderr
         killed = result.returncode != 0
+        if killed and ("could not compile" in result.stderr or "\nerror[E" in result.stderr):
+            print(f"[result] {name}: INVALID（编译失败不算 KILL）", file=sys.stderr)
+            print(output[-2000:], file=sys.stderr)
+            return 2
         print(f"[result] {name}: {'KILL' if killed else 'ALIVE'} (exit={result.returncode})")
         if not killed:
-            print((result.stdout + result.stderr)[-2000:], file=sys.stderr)
+            print(output[-2000:], file=sys.stderr)
         return 0 if killed else 1
     finally:
         path.write_text(original, encoding="utf-8")

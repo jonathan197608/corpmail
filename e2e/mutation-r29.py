@@ -68,13 +68,15 @@ MUTATIONS = {
         """if boot_req.path == "/boot" {""",
         rust_test("r28_boot_page_served_before_state_ready"),
     ),
-    # R35：旧变异用 url.clone() 是语义等价改写，只因静态字符串守卫才 KILL，
-    # 属于检不出真回归的假 KILL。改成真正的行为回归：装配后仍跳回 boot 页，
-    # 用户永远看不到应用入口；编译通过且测试必须失败。
+    # R35：旧变异用 url.clone() 是语义等价改写，只因静态字符串守卫才 KILL。
+    # R36：第一次改成 navigate(&format!(...)) 虽是行为回归，却因 WebviewWindow::
+    # navigate 收 Url 值而编译失败（exit 101 被旧脚本当 KILL，仍是假 KILL）。
+    # 现先解析成 Url 再跳 boot 页：编译通过、行为真实错误、静态锚点消失。
     "navigate_prod_removed": (
         "src-tauri/src/lib.rs",
         """                        if let Err(err) = window.navigate(url) {""",
-        """                        if let Err(err) = window.navigate(&format!("{APP_URL}__boot")) {""",
+        """                        let boot_url: tauri::Url = format!("{APP_URL}__boot").parse().expect("入口 URL 恒合法");
+                        if let Err(err) = window.navigate(boot_url) {""",
         rust_test("r28_window_shown_before_state_assembly_and_navigate"),
     ),
 }
@@ -96,10 +98,15 @@ def main():
         path.write_text(original.replace(old, new, 1), encoding="utf-8")
         print(f"[mutate] {name}: 已改 {rel}")
         result = subprocess.run(argv, cwd=ROOT / cwd, capture_output=True, text=True)
+        output = result.stdout + result.stderr
         killed = result.returncode != 0
+        if killed and ("could not compile" in result.stderr or "\nerror[E" in result.stderr):
+            print(f"[result] {name}: INVALID（编译失败不算 KILL）", file=sys.stderr)
+            print(output[-2000:], file=sys.stderr)
+            return 2
         print(f"[result] {name}: {'KILL' if killed else 'ALIVE'} (exit={result.returncode})")
         if not killed:
-            print((result.stdout + result.stderr)[-2000:], file=sys.stderr)
+            print(output[-2000:], file=sys.stderr)
         return 0 if killed else 1
     finally:
         path.write_text(original, encoding="utf-8")

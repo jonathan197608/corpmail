@@ -3713,7 +3713,18 @@ pub fn save_all_attachments(
         // 是（含悬空）符号链接，exists() 为 false 会让 std::fs::write 跟着
         // 链写到目录外。逐文件也走 guard_save_dest（含 symlink_metadata 拒链）。
         guard_save_dest(state, &target.to_string_lossy())?;
-        std::fs::write(&target, &bytes).map_err(|err| format!("写入「{name}」失败：{err}"))?;
+        // R36：guard 与写入之间仍可能被换成软链；与附件入库同口径用
+        // create_new(true)（O_EXCL）原子创建，竞态置入目录项时直接失败而不是覆盖。
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|err| format!("写入「{name}」失败：{err}"))?;
+            file.write_all(&bytes)
+                .map_err(|err| format!("写入「{name}」失败：{err}"))?;
+        }
         saved += 1;
     }
     Ok((saved, skipped))

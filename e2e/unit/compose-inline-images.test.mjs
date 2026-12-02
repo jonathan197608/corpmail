@@ -15,7 +15,10 @@ const APP_JS = readFileSync(path.join(here, '../../ui-dist/app.js'), 'utf8');
 const START = '// --- R35 inline image core START ---';
 const END = '// --- R35 inline image core END ---';
 
-function harness(html = '<p>正文</p><img src="data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">') {
+function harness(
+    html = '<p>正文</p><img src="data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">',
+    trigger = 'form',
+) {
     const listeners = {};
     const notes = [];
     const hidden = { value: '' };
@@ -32,6 +35,11 @@ function harness(html = '<p>正文</p><img src="data:image/png;base64,AAAAAAAAAA
         contains: (node) => node === hidden,
         closest: (sel) => (sel === 'form' ? form : null),
     };
+    const button = {
+        closest: (sel) => (sel === 'form' ? form : null),
+        matches: (sel) => sel === 'button[hx-post="/compose/send"]',
+    };
+    const elt = trigger === 'button' ? button : form;
     const ctx = vm.createContext({
         mbxEditor: editor,
         MBX_IC: { check: '✓' },
@@ -53,14 +61,14 @@ function harness(html = '<p>正文</p><img src="data:image/png;base64,AAAAAAAAAA
     // 测试用小阈值，避免真的造 2MB 字符串
     ctx.MBX_INLINE_IMG_LIMIT = 16;
     return {
-        editor, form, hidden, notes, listeners,
+        editor, form, hidden, notes, listeners, elt,
         config: (params = {}) => {
-            listeners['htmx:configRequest'][0]({ detail: { elt: form, parameters: params } });
+            listeners['htmx:configRequest'][0]({ detail: { elt, parameters: params } });
             return params;
         },
         after: (status, responseText = '') => {
             listeners['htmx:afterRequest'][0]({
-                detail: { elt: form, xhr: { status, responseText } },
+                detail: { elt, xhr: { status, responseText } },
             });
         },
     };
@@ -107,14 +115,41 @@ test('真实成功后才替换为占位文本并提示', () => {
     assert.match(h.notes[0], /1 张超过 2MB 的内嵌图片已转为附件/);
 });
 
-test('请求在途期间用户又编辑正文：保留新编辑，不覆盖', () => {
+test('在途编辑只替换已落附件的原图，保留新文字', () => {
     const h = harness();
     h.config();
     const edited = '<p>用户刚补的内容</p><img src="data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">';
     h.editor.setHtml(edited);
     h.after(200, '');
-    assert.equal(h.editor.html, edited, '不得用请求发起时的快照覆盖在途新编辑');
-    assert.equal(h.notes.length, 0);
+    assert.match(h.editor.html, /用户刚补的内容/, '在途新文字不得被旧快照覆盖');
+    assert.equal(h.editor.html.includes('data:image/png;base64,'), false, '已落附件的原图应改占位');
+    assert.match(h.editor.html, /图片超过 2MB/);
+    // R36：旧实现的整段跳过会让原图留在编辑器，autosave changed 补发再传一次，
+    // 同一张图重复落附件；这里要求新编辑保留但原图必须占位。
+    assert.equal(h.notes.length, 1);
+});
+
+test('在途新增的另一张大图保留，留给下一次请求落附件', () => {
+    const h = harness();
+    h.config();
+    const edited = '<p>补充</p>'
+        + '<img src="data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">'
+        + '<img src="data:image/png;base64,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB">';
+    h.editor.setHtml(edited);
+    h.after(200, '');
+    assert.equal(h.editor.html.includes('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'), false, '本次已落附件的原图改占位');
+    assert.ok(h.editor.html.includes('BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'), '在途新增的图不能变成无附件占位');
+    assert.match(h.editor.html, /补充/);
+});
+
+test('发送按钮触发路径也注入参数，并只替换本次已落附件的图', () => {
+    const h = harness(undefined, 'button');
+    const params = h.config();
+    assert.ok(params.inline_images, '立即发送走 button 触发也必须注入 inline_images');
+    assert.match(params.body_html, /已转为附件/);
+    h.after(200, '');
+    assert.equal(h.editor.html.includes('data:image/png;base64,'), false);
+    assert.match(h.editor.html, /图片超过 2MB/);
 });
 
 test('两个处理器都注册在 body 上（接线不得漏）', () => {
