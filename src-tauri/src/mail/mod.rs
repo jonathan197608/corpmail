@@ -3709,7 +3709,10 @@ pub fn save_all_attachments(
         let name = unique_file_name(dir, &base, &used);
         used.push(name.clone());
         let target = dir.join(&name);
-        guard_sensitive_path(state, &target.to_string_lossy())?;
+        // R35 P2：目标目录过了白名单不代表目录内每个名字都安全——若同名位置
+        // 是（含悬空）符号链接，exists() 为 false 会让 std::fs::write 跟着
+        // 链写到目录外。逐文件也走 guard_save_dest（含 symlink_metadata 拒链）。
+        guard_save_dest(state, &target.to_string_lossy())?;
         std::fs::write(&target, &bytes).map_err(|err| format!("写入「{name}」失败：{err}"))?;
         saved += 1;
     }
@@ -3719,7 +3722,11 @@ pub fn save_all_attachments(
 /// 目录内去重名：`报告.pdf` → `报告 (2).pdf` → `报告 (3).pdf`。
 /// 同时检查磁盘已有文件与本批用过的名字（不静默覆盖）。
 fn unique_file_name(dir: &Path, filename: &str, used: &[String]) -> String {
-    let taken = |name: &str| used.iter().any(|u| u == name) || dir.join(name).exists();
+    // R35：用 symlink_metadata 而非 exists()——悬空软链 exists() 为 false，
+    // 会被当成可用名字，写入时却跟随链落到目录外。任何目录项都视为已占用。
+    let taken = |name: &str| {
+        used.iter().any(|u| u == name) || std::fs::symlink_metadata(dir.join(name)).is_ok()
+    };
     if !taken(filename) {
         return filename.to_string();
     }

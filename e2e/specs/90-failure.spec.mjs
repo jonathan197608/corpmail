@@ -152,9 +152,19 @@ describe('90 失败链路', () => {
       // 两段式第一段（R6）：模态必须真的出现过——旧断言只看「最终不可见」，
       // 模态从未创建时同样为 false，属假阳性
       expect(await browser.execute(() => window.__MBX_MASK_SEEN__ === true)).toBe(true)
-      // hidden 必须真的生效（A2：作者样式 display:flex 会压过 UA [hidden]）
-      const mask = await $('#migrate-mask')
-      expect(await mask.isDisplayed()).toBe(false)
+      // hidden 必须真的生效（A2：作者样式 display:flex 会压过 UA [hidden]）。
+      // R35：isDisplayed() 的负向断言不可靠——元素不存在也返回 false；改为
+      // 直接读 hidden 属性 + computed display，两个条件必须同时成立。
+      const maskState = await browser.execute(() => {
+        const el = document.querySelector('#migrate-mask')
+        if (!el) return { exists: false, hidden: false, display: 'flex' }
+        return {
+          exists: true,
+          hidden: el.hidden === true,
+          display: getComputedStyle(el).display,
+        }
+      })
+      expect(maskState).toEqual({ exists: true, hidden: true, display: 'none' })
       // R4：真实 mbxMoveDataDir 换入存储 pane 后必须派发冒泡的 afterSettle，
       // detail.target 是换入的 #settings-pane（rebaselineAll 依赖它建基线）
       const settles = await browser.execute(() =>

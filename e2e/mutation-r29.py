@@ -68,10 +68,13 @@ MUTATIONS = {
         """if boot_req.path == "/boot" {""",
         rust_test("r28_boot_page_served_before_state_ready"),
     ),
+    # R35：旧变异用 url.clone() 是语义等价改写，只因静态字符串守卫才 KILL，
+    # 属于检不出真回归的假 KILL。改成真正的行为回归：装配后仍跳回 boot 页，
+    # 用户永远看不到应用入口；编译通过且测试必须失败。
     "navigate_prod_removed": (
         "src-tauri/src/lib.rs",
         """                        if let Err(err) = window.navigate(url) {""",
-        """                        if let Err(err) = window.navigate(url.clone()) {""",
+        """                        if let Err(err) = window.navigate(&format!("{APP_URL}__boot")) {""",
         rust_test("r28_window_shown_before_state_assembly_and_navigate"),
     ),
 }

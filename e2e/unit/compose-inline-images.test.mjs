@@ -1,0 +1,123 @@
+// R35 P1：撰写页超大内嵌图片的剥离此前发生在 htmx:configRequest，
+// 而同阶段后续校验（mbxComposePrecheck / 定时发送 capture）会 preventDefault。
+// 请求没发出，编辑器却已被 setHtml 换成占位文本，用户图片永久丢失。
+// 本测试把 app.js 的 R35 core 原样放进 vm，验证：configRequest 只算参数、
+// 只有真实成功响应才落地编辑器、失败/取消/并发编辑都保留原图。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const APP_JS = readFileSync(path.join(here, '../../ui-dist/app.js'), 'utf8');
+const START = '// --- R35 inline image core START ---';
+const END = '// --- R35 inline image core END ---';
+
+function harness(html = '<p>正文</p><img src="data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">') {
+    const listeners = {};
+    const notes = [];
+    const hidden = { value: '' };
+    const card = {
+        firstChild: null,
+        insertBefore: (node) => notes.push(node.textContent || node.innerHTML),
+    };
+    const editor = {
+        html,
+        getHtml: () => editor.html,
+        setHtml: (next) => { editor.html = next; },
+    };
+    const form = {
+        contains: (node) => node === hidden,
+        closest: (sel) => (sel === 'form' ? form : null),
+    };
+    const ctx = vm.createContext({
+        mbxEditor: editor,
+        MBX_IC: { check: '✓' },
+        document: {
+            getElementById: (id) => (id === 'body-html' ? hidden : null),
+            querySelector: (sel) => (sel === '.compose-card' ? card : null),
+            createElement: () => ({ className: '', innerHTML: '', textContent: '' }),
+            body: {
+                addEventListener: (type, fn) => {
+                    (listeners[type] ||= []).push(fn);
+                },
+            },
+        },
+    });
+    const start = APP_JS.indexOf(START);
+    const end = APP_JS.indexOf(END);
+    assert.ok(start >= 0 && end > start, 'app.js 必须带 R35 inline image core 锚点');
+    vm.runInContext(APP_JS.slice(start, end), ctx);
+    // 测试用小阈值，避免真的造 2MB 字符串
+    ctx.MBX_INLINE_IMG_LIMIT = 16;
+    return {
+        editor, form, hidden, notes, listeners,
+        config: (params = {}) => {
+            listeners['htmx:configRequest'][0]({ detail: { elt: form, parameters: params } });
+            return params;
+        },
+        after: (status, responseText = '') => {
+            listeners['htmx:afterRequest'][0]({
+                detail: { elt: form, xhr: { status, responseText } },
+            });
+        },
+    };
+}
+
+test('configRequest 只算参数，不提前改编辑器', () => {
+    const h = harness();
+    const original = h.editor.html;
+    const params = h.config();
+    assert.ok(params.inline_images, '必须注入 inline_images 参数');
+    assert.match(params.inline_images, /image\.png/);
+    assert.match(params.body_html, /已转为附件/);
+    assert.equal(h.editor.html, original, 'configRequest 不得 setHtml——请求可能被后续校验取消');
+    assert.equal(h.notes.length, 0, '请求尚未发出不得提示"已转为附件，将随邮件发送"');
+});
+
+test('请求被取消（无 afterRequest）后图片仍在编辑器里', () => {
+    const h = harness();
+    const original = h.editor.html;
+    h.config();
+    // 模拟 mbxComposePrecheck preventDefault：afterRequest 永不触发
+    assert.equal(h.editor.html, original);
+    assert.equal(h.editor.html.includes('data:image/png;base64,'), true);
+});
+
+test('后端失败（500 / ok:false）不替换编辑器，避免附件没落图先丢', () => {
+    for (const [status, text] of [[500, ''], [200, '{"ok":false}']]) {
+        const h = harness();
+        const original = h.editor.html;
+        h.config();
+        h.after(status, text);
+        assert.equal(h.editor.html, original, `${status}/${text} 失败必须保留原图`);
+        assert.equal(h.notes.length, 0);
+    }
+});
+
+test('真实成功后才替换为占位文本并提示', () => {
+    const h = harness();
+    h.config();
+    h.after(200, '');
+    assert.equal(h.editor.html.includes('data:image/png;base64,'), false);
+    assert.match(h.editor.html, /图片超过 2MB/);
+    assert.equal(h.notes.length, 1);
+    assert.match(h.notes[0], /1 张超过 2MB 的内嵌图片已转为附件/);
+});
+
+test('请求在途期间用户又编辑正文：保留新编辑，不覆盖', () => {
+    const h = harness();
+    h.config();
+    const edited = '<p>用户刚补的内容</p><img src="data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">';
+    h.editor.setHtml(edited);
+    h.after(200, '');
+    assert.equal(h.editor.html, edited, '不得用请求发起时的快照覆盖在途新编辑');
+    assert.equal(h.notes.length, 0);
+});
+
+test('两个处理器都注册在 body 上（接线不得漏）', () => {
+    const h = harness();
+    assert.deepEqual(Object.keys(h.listeners).sort(), ['htmx:afterRequest', 'htmx:configRequest']);
+});

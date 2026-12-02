@@ -210,24 +210,39 @@ impl Drop for SendGuard {
 
 /// 申请发送许可：冻结期先等解冻；置位计数后**二次确认**冻结位仍未置起。
 /// 二次确认发现冻结时必须先撤计数再等，否则迁移等计数归零、这里等解冻，
-/// 双方互锁直到迁移超时。返回 None = 进程正在退出，id 留 queued 待重启补发。
+/// 双方互锁直到迁移超时。R35：正常未冻结路径此前不查退出位，退出中的
+/// worker 仍会发起新 SMTP 投递；现统一在入口与二次确认处检查。
+/// 返回 None = 进程正在退出，id 留 queued 待重启补发。
 fn acquire_send_slot(
     flag: &std::sync::atomic::AtomicBool,
     counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> Option<SendGuard> {
+    acquire_send_slot_with(flag, counter, crate::shutdown_requested)
+}
+
+/// 退出判据由调用方注入，便于单测在**不污染全局 SHUTDOWN** 的前提下钉死
+/// 未冻结路径的退出检查（R35）。`&shutdown` 避免把闭包 move 进等待函数。
+fn acquire_send_slot_with<F: Fn() -> bool>(
+    flag: &std::sync::atomic::AtomicBool,
+    counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    shutdown: F,
+) -> Option<SendGuard> {
     loop {
+        if shutdown() {
+            return None;
+        }
         if flag.load(std::sync::atomic::Ordering::SeqCst) {
             eprintln!("[send] 迁移冻结中，邮件保持排队，解冻后继续派发");
-            if !wait_while_frozen(flag, crate::shutdown_requested) {
+            if !wait_while_frozen(flag, &shutdown) {
                 return None;
             }
         }
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = SendGuard(std::sync::Arc::clone(counter));
-        if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+        // 冻结与退出都要二次确认；任一置起先撤计数再重来/退出，避免与迁移互锁
+        if !flag.load(std::sync::atomic::Ordering::SeqCst) && !shutdown() {
             return Some(guard);
         }
-        // 置位与二次检查之间冻结被置起：撤计数先让迁移能继续，再等解冻重来
         drop(guard);
     }
 }

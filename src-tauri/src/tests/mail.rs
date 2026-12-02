@@ -1498,6 +1498,30 @@ fn save_all_attachments_writes_dir_without_overwrite() {
     cleanup(&dir);
 }
 
+/// R35 P2：目标目录内的悬空软链不能成为写入目标——exists() 看不到它，
+/// std::fs::write 却会跟着链在目录外创建文件。
+#[cfg(unix)]
+#[test]
+fn r35_save_all_attachments_does_not_follow_dangling_symlink() {
+    use std::os::unix::fs::symlink;
+    let (state, dir) = temp_state("r35-save-all-symlink");
+    let id = save_draft(&state, &draft("符号链接", "正文")).unwrap();
+    let src = dir.join("src.txt");
+    std::fs::write(&src, b"REAL").unwrap();
+    add_attachments(&state, id, &[src.to_str().unwrap().into()]).unwrap();
+
+    let dest = dir.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    let outside = dir.join("outside.txt");
+    symlink(&outside, dest.join("src.txt")).unwrap();
+
+    let (saved, skipped) = save_all_attachments(&state, id, dest.to_str().unwrap()).unwrap();
+    assert_eq!((saved, skipped), (1, 0), "软链名应视为已占用，改用序号名保存");
+    assert!(!outside.exists(), "悬空软链的目标不得被创建");
+    assert_eq!(std::fs::read(dest.join("src (2).txt")).unwrap(), b"REAL");
+    cleanup(&dir);
+}
+
 /// A4 全部另存：目录不存在 / 无附件 的错误路径
 #[test]
 fn save_all_attachments_rejects_missing_dir_and_empty_mail() {

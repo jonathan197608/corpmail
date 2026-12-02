@@ -6876,6 +6876,10 @@ fn side_frame_returns_bare_sidebar_fragment() {
     assert!(frag.contains("<aside"), "应为侧栏片段：{frag}");
     assert!(!frag.contains("<!doctype"), "不应带整页布局");
     assert!(frag.contains("fetch-status"), "侧栏含收件状态条");
+    assert!(
+        frag.contains(r#"data-running="false""#),
+        "空闲侧栏状态条须显式回写 false，避免换入后禁用态由旧 DOM 决定：{frag}"
+    );
     // 计数与高亮：收件箱 1 / 未读 1；当前 folder=sent 高亮（2026-11-04 起
     // 文件夹名套 .fw 胶囊、列表增加设置行，断言按新结构）
     assert!(
@@ -6886,6 +6890,41 @@ fn side_frame_returns_bare_sidebar_fragment() {
     assert!(
         frag.contains(r#"class="folder on" href="/?folder=sent""#),
         "folder 参数应驱动高亮：{frag}"
+    );
+    cleanup(&dir);
+}
+
+/// R35 P2：侧栏刷新会 outerHTML 换入 side.html 里的空 #fetch-status。
+/// 此前占位片段不带 data-running，app.js 的 afterSwap 立即把「收取」按钮
+/// 与设置入口误放开，直到下一次 2s 状态轮询才纠正——期间可重复触发收件。
+#[test]
+fn r35_side_frame_keeps_fetch_running_disable_state() {
+    let (state, dir) = temp_state("r35-side-fetch-running");
+    state
+        .set_batch(&[
+            (keys::ACCOUNT_PREFIX, "demo"),
+            (keys::DISPLAY_NAME, "张伟"),
+            (keys::ACCOUNT_DOMAIN, "@chinatelecom.cn"),
+        ])
+        .unwrap();
+    {
+        // 白盒注入收件进行中（started_at 必须同步，避免看门狗当成挂起轮复位）
+        let mut s = state.fetch_state.lock().unwrap();
+        s.running = true;
+        s.started_at = mail::now_epoch();
+    }
+    let frag = body(&route(
+        &state,
+        &assets(),
+        &req_q("GET", "/side/frame", "folder=inbox", b""),
+        &FakeTester {
+            smtp_ok: true,
+            imap_ok: true,
+        },
+    ));
+    assert!(
+        frag.contains(r#"data-running="true""#),
+        "收件中侧栏刷新必须继承禁用态，不得让按钮短暂误放开：{frag}"
     );
     cleanup(&dir);
 }

@@ -1502,6 +1502,15 @@ fn r33_cid_inline_accepts_uppercase_and_unquoted_src() {
     // 只改 img 标签，正文里出现的同形文本不动
     let plain = r#"<p>src=cid:logo@x</p>"#;
     assert_eq!(inline_cid_images(plain, &mail), plain, "不得改正文普通文本");
+    // R35：helper 改完还要经 sanitize_html；若 html5ever 不把 `<image>`
+    // 规范化成 `<img>` 而是整个剥掉，上面的修复对用户就是无效的。
+    let image_raw = raw.replace("<img ", "<image ");
+    let parsed = parse_incoming(1, 2, false, Some(1), image_raw.as_bytes()).unwrap();
+    let body = parsed.body_html.unwrap_or_default();
+    assert!(
+        body.contains("data:image/png;base64,"),
+        "`<image>` 内联图经净化后仍须保留：{body}"
+    );
 }
 
 #[test]

@@ -32,6 +32,7 @@
     {# 收件状态条（原全局浮条移入侧栏；空闲态每 8s 低频轮询——否则后台定时收取
        完成时 just_finished 无人消费，前端永不刷新；收取中每 2s） #}
     <div id="fetch-status" class="fetch-status fetch-status-side"
+         data-running="{{ 'true' if frame.fetch_running else 'false' }}"
          hx-get="/emails/fetch/status" hx-trigger="load" hx-swap="outerHTML"></div>
     <div class="side-foot">
         {# 账号信息（2026-11-04）：头像删除，姓名+邮箱两行占满侧栏宽 #}

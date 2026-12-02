@@ -295,6 +295,9 @@ pub(super) struct FrameCtx {
     pub(super) folder: String,
     /// A10：迁移冻结期禁用侧栏「撰写邮件」入口（GET /compose 也回只读提示页）
     pub(super) compose_blocked: bool,
+    /// R35：侧栏占位状态条须回显收件中。此前 side.html 换入的空 #fetch-status
+    /// 不带 data-running，app.js 的 afterSwap 立即误判空闲、放开「收取」与设置入口。
+    pub(super) fetch_running: bool,
 }
 
 #[derive(Serialize)]
@@ -3966,6 +3969,7 @@ pub(super) fn frame_of(
     folder: &str,
     counts: &HashMap<&'static str, i64>,
     compose_blocked: bool,
+    fetch_running: bool,
 ) -> FrameCtx {
     FrameCtx {
         display_name: if display.is_empty() {
@@ -3984,6 +3988,7 @@ pub(super) fn frame_of(
         draft: counts["draft"],
         folder: folder.into(),
         compose_blocked,
+        fetch_running,
     }
 }
 
@@ -4298,6 +4303,7 @@ fn frame_ctx(state: &AppState, folder: &str) -> FrameCtx {
         folder,
         &counts,
         state.migration_pending(),
+        state.fetch_snapshot().running,
     )
 }
 

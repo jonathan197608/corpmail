@@ -208,6 +208,7 @@ pub(super) fn settings_ctx(
             "settings",
             &counts,
             state.migration_pending(),
+            state.fetch_snapshot().running,
         ),
         tab: tab.into(),
         smtp_host: g(keys::SMTP_HOST),

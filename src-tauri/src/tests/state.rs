@@ -2711,12 +2711,31 @@ fn p44_wait_while_frozen_resumes_after_thaw_and_send_worker_uses_it() {
         .split("fn acquire_send_slot(")
         .nth(1)
         .expect("acquire_send_slot 必须存在")
+        .split("/// 退出判据由调用方注入")
+        .next()
+        .expect("helper 函数体必须闭合");
+    assert!(
+        helper.contains("acquire_send_slot_with(flag, counter, crate::shutdown_requested)"),
+        "生产入口必须把全局退出判据注入 helper（R35）"
+    );
+    let inner = src
+        .split("fn acquire_send_slot_with<")
+        .nth(1)
+        .expect("acquire_send_slot_with 必须存在")
         .split("/// 迁移冻结位的 RAII 复位")
         .next()
         .expect("helper 函数体必须闭合");
     assert!(
-        helper.contains("wait_while_frozen(flag, crate::shutdown_requested)"),
+        inner.contains("wait_while_frozen(flag, &shutdown)"),
         "冻结等待必须同时传入退出判据，避免成功迁移后永久 sleep"
+    );
+    assert!(
+        inner.contains("if shutdown()"),
+        "未冻结路径也必须检查退出位，否则退出中仍会发起 SMTP 投递"
+    );
+    assert!(
+        inner.contains("&& !shutdown()"),
+        "置位计数后必须二次确认退出位，覆盖竞态"
     );
 }
 
@@ -3312,6 +3331,47 @@ fn r33_acquire_send_slot_waits_unfreeze_then_counts() {
     unfreeze.join().unwrap();
     drop(guard);
     assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// R35 P2：此前只有冻结等待分支经 `wait_while_frozen` 附带查退出位；未冻结
+/// 时 worker 在退出过程中仍会登记计数并调用 dispatch_one，发起新 SMTP 投递。
+#[test]
+fn r35_acquire_send_slot_rejects_shutdown_without_freeze() {
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = acquire_send_slot_with(&flag, &counter, || {
+        stop.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    assert!(guard.is_none(), "退出位必须阻止任何新 SMTP 投递");
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "退出时不得登记 in-flight 计数"
+    );
+}
+
+/// R35：退出位在入口检查通过后才置起时，必须靠二次确认拦下本次投递。
+#[test]
+fn r35_acquire_send_slot_rechecks_shutdown_after_counter() {
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let guard = acquire_send_slot_with(&flag, &counter, || {
+        // 第一次（入口）放行，第二次（计数后二次确认）才报告退出
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+    });
+    assert!(guard.is_none(), "置位后才置起的退出位必须拦下投递");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "入口、计数后二次确认、重来后的入口共查三次退出位"
+    );
+    assert_eq!(
+        counter.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "二次确认失败必须先撤计数再退出"
+    );
 }
 
 #[test]

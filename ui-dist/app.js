@@ -1677,11 +1677,17 @@ function mbxUpgradeHtml() {
 }
 
 // htmx 发请求前注入编辑器当前 HTML，并执行"超大内嵌图片转附件"策略：
+// --- R35 inline image core START ---
 // ≥2MB 的 data:image 从正文剥离为 inline_images 参数（后端落为附件），
 // 编辑器内替换为占位说明，防止 base64 撑爆单封体积。
 // 注：不能靠 submit 事件刷新 hidden——htmx 的 submit 处理先注册
 //（defer 顺序 htmx→app.js），后注册的监听来不及更新字段值。
 var MBX_INLINE_IMG_LIMIT = 2 * 1024 * 1024;
+// R35 P1：剥离结果先只算参数，**不得**在 htmx:configRequest 里 setHtml——
+// 后续校验（mbxComposePrecheck）/定时发送 capture 都可能 preventDefault，
+// 请求不会发出，编辑器却被换成占位文本，图片永久丢失。改为按 form 暂存，
+// 只有 htmx:afterRequest 确认请求真实结束后才落地编辑器。
+var MBX_INLINE_PREPARE = [];
 
 function mbxExtractOversizedInlineImages(html) {
     var converted = [];
@@ -1697,18 +1703,7 @@ function mbxExtractOversizedInlineImages(html) {
         converted.push({ name: 'image.' + ext, mime: m[1], data: payload });
         return '<p>〔图片超过 2MB，已转为附件：image.' + ext + '〕</p>';
     });
-    return { html: out, converted: converted };
-}
-
-function mbxMigrateInlineImages() {
-    if (mbxEditor) {
-        var r = mbxExtractOversizedInlineImages(mbxEditor.getHtml());
-        if (r.converted.length > 0) {
-            mbxEditor.setHtml(r.html);
-            return r.converted;
-        }
-    }
-    return [];
+    return { html: out, converted: converted, original: html };
 }
 
 // 提交归属表单判定：evt.elt 可能是 form（存草稿 submit）也可能是发送按钮本身
@@ -1731,26 +1726,75 @@ function mbxEnsureTableBorders(html) {
     return html.replace(/<table(?![^>]*\bborder\s*=)/gi, '<table border="1"');
 }
 
+function mbxPrepareInlineImages() {
+    if (!mbxEditor) return { html: '', converted: [], original: '' };
+    return mbxExtractOversizedInlineImages(mbxEditor.getHtml());
+}
+
+function mbxRememberInlinePreparation(form, prepared) {
+    // 同一 form 的取消请求会留下旧条目；下次请求先清掉，绝不跨请求误用
+    MBX_INLINE_PREPARE = MBX_INLINE_PREPARE.filter(function (e) { return e.form !== form; });
+    if (prepared && prepared.converted.length > 0) {
+        MBX_INLINE_PREPARE.push({ form: form, prepared: prepared });
+    }
+}
+
+function mbxInlineWriteSucceeded(xhr) {
+    if (!xhr || typeof xhr.status !== 'number' || xhr.status < 200 || xhr.status >= 300) return false;
+    var text = xhr.responseText;
+    if (!text) return true;
+    try {
+        var body = JSON.parse(text);
+        return !(body && body.ok === false);
+    } catch (e) {
+        return true;
+    }
+}
+
+function mbxApplyInlinePreparation(ev) {
+    var detail = ev.detail || {};
+    var form = mbxComposeForm(detail.elt);
+    if (!form) return;
+    var idx = -1;
+    for (var i = 0; i < MBX_INLINE_PREPARE.length; i++) {
+        if (MBX_INLINE_PREPARE[i].form === form) { idx = i; break; }
+    }
+    if (idx < 0) return;
+    var entry = MBX_INLINE_PREPARE.splice(idx, 1)[0];
+    // 取消/后端失败都没落附件，必须保留原图；只有真实成功响应才替换编辑器。
+    if (!mbxInlineWriteSucceeded(detail.xhr)) return;
+    if (!entry.prepared.converted.length || !mbxEditor) return;
+    // 请求在途期间用户又改了正文：保留新编辑，宁可留原图也不覆盖。
+    if (typeof mbxEditor.getHtml === 'function'
+        && mbxEditor.getHtml() !== entry.prepared.original) return;
+    mbxEditor.setHtml(entry.prepared.html);
+    var note = document.querySelector('.compose-note-inline') || document.createElement('div');
+    note.className = 'compose-note ok compose-note-inline';
+    note.innerHTML = MBX_IC.check + ' ' + entry.prepared.converted.length + ' 张超过 2MB 的内嵌图片已转为附件';
+    var card = document.querySelector('.compose-card');
+    if (card) card.insertBefore(note, card.firstChild);
+}
+
 document.body.addEventListener('htmx:configRequest', function (ev) {
     var detail = ev.detail || {};
     var form = mbxComposeForm(detail.elt);
     var hidden = document.getElementById('body-html');
     if (mbxEditor && form && hidden && form.contains(hidden) && detail.parameters) {
-        var converted = mbxMigrateInlineImages();
-        if (converted.length > 0) {
-            detail.parameters['inline_images'] = JSON.stringify(converted);
-            var note = document.querySelector('.compose-note-inline') || document.createElement('div');
-            note.className = 'compose-note ok compose-note-inline';
-            note.innerHTML = MBX_IC.check + ' ' + converted.length + ' 张超过 2MB 的内嵌图片已转为附件，将随邮件发送';
-            var card = document.querySelector('.compose-card');
-            if (card) card.insertBefore(note, card.firstChild);
+        var prepared = mbxPrepareInlineImages();
+        mbxRememberInlinePreparation(form, prepared);
+        if (prepared.converted.length > 0) {
+            detail.parameters['inline_images'] = JSON.stringify(prepared.converted);
+        } else {
+            delete detail.parameters['inline_images'];
         }
         // 双保险：hidden.value 同步 + 参数显式覆盖（后者优先生效）。
         // 外发表格补 border=1（M1-5）：编辑器自建表格在收件方客户端才有分隔线
-        hidden.value = mbxEnsureTableBorders(mbxEditor.getHtml());
+        hidden.value = mbxEnsureTableBorders(prepared.html);
         detail.parameters['body_html'] = hidden.value;
     }
 });
+document.body.addEventListener('htmx:afterRequest', mbxApplyInlinePreparation);
+// --- R35 inline image core END ---
 
 // --- A10 migration draft flush core START ---
 // 迁移发起前必须把撰写页内容写进旧库：冻结位在 POST /settings/storage/move
