@@ -1522,7 +1522,7 @@ fn r35_save_all_attachments_does_not_follow_dangling_symlink() {
     cleanup(&dir);
 }
 
-/// R36：目录内去重名与 guard 之间仍可能被竞态换成软链；写入必须 O_EXCL。
+/// R36/R37：批量另存必须 O_EXCL；结束锚点必须存在，且 EEXIST 应重试而非整批中止。
 #[test]
 fn r36_save_all_attachments_uses_create_new() {
     let src = std::fs::read_to_string(concat!(
@@ -1530,21 +1530,157 @@ fn r36_save_all_attachments_uses_create_new() {
         "/src/mail/mod.rs"
     ))
     .expect("mail/mod.rs 可读");
-    let body = src
+    let remainder = src
         .split("pub fn save_all_attachments(")
         .nth(1)
-        .expect("save_all_attachments 必须存在")
-        .split("/// 目录内去重名")
-        .next()
-        .expect("函数体必须闭合");
+        .expect("save_all_attachments 必须存在");
+    let parts: Vec<&str> = remainder.split("/// 目录内去重名").collect();
+    assert!(parts.len() >= 2, "函数体结束锚点丢失，护栏会静默假绿");
+    let body = parts[0];
     assert!(
-        body.contains(".create_new(true)"),
-        "批量另存必须与附件入库同口径原子创建，避免 guard 后 TOCTOU 覆盖"
+        body.contains("write_new_at(&target"),
+        "批量另存必须走 O_EXCL 原子创建，避免 guard 后 TOCTOU 覆盖"
     );
     assert!(
-        !body.contains("std::fs::write(&target"),
+        body.contains("ErrorKind::AlreadyExists") && body.contains("attempt < 7"),
+        "EEXIST 必须重试新名字，不能让整批另存中止"
+    );
+    assert!(
+        !body.contains("std::fs::write("),
         "不得退回会跟随软链的 std::fs::write：{body}"
     );
+    assert!(!body.contains("truncate(true)"), "不得退回 O_TRUNC：{body}");
+}
+
+#[test]
+fn r37_write_new_at_uses_create_new() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/mail/mod.rs"
+    ))
+    .expect("mail/mod.rs 可读");
+    let body = src
+        .split("fn write_new_at(")
+        .nth(1)
+        .expect("write_new_at 必须存在")
+        .split("/// R37：原子替换写入")
+        .next()
+        .expect("write_new_at 函数体必须闭合");
+    assert!(
+        body.contains(".create_new(true)") && body.contains("remove_file(path)"),
+        "O_EXCL 创建 + 写失败清理残缺文件：{body}"
+    );
+    assert!(!body.contains("truncate(true)"), "不得退回 O_TRUNC：{body}");
+}
+
+/// R37：单文件另存与 EML/MD 导出不得残留 guard→write 竞态软链窗口。
+#[test]
+fn r37_single_save_and_exports_use_atomic_replace() {
+    let mail_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/mail/mod.rs"
+    ))
+    .expect("mail/mod.rs 可读");
+    let single = mail_src
+        .split("pub fn save_attachment_to(")
+        .nth(1)
+        .expect("save_attachment_to 必须存在")
+        .split("/// 全部另存")
+        .next()
+        .expect("单文件另存函数体必须闭合");
+    assert!(
+        single.contains("write_dest_replacing(state, &dest"),
+        "单文件另存必须走原子替换：{single}"
+    );
+    assert!(!single.contains("std::fs::write("), "单文件另存不得裸写：{single}");
+
+    let router_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/ui/router.rs"
+    ))
+    .expect("router.rs 可读");
+    let eml = router_src
+        .split("fn email_export_eml(")
+        .nth(1)
+        .expect("email_export_eml 必须存在")
+        .split("fn email_export_md(")
+        .next()
+        .expect("EML 导出函数体必须闭合");
+    let md = router_src
+        .split("fn email_export_md(")
+        .nth(1)
+        .expect("email_export_md 必须存在")
+        .split("/// 标记已读")
+        .next()
+        .expect("MD 导出函数体必须闭合");
+    for (name, body) in [("EML", eml), ("MD", md)] {
+        assert!(
+            body.contains("mail::write_dest_replacing(state, &dest"),
+            "{name} 导出必须走原子替换：{body}"
+        );
+        assert!(!body.contains("std::fs::write("), "{name} 导出不得裸写：{body}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r37_write_replace_at_replaces_symlink_without_following() {
+    use std::os::unix::fs::symlink;
+    let (_state, dir) = temp_state("r37-write-replace");
+    let outside = dir.join("outside.txt");
+    let link = dir.join("dest.txt");
+    std::fs::write(&outside, b"KEEP").unwrap();
+    symlink(&outside, &link).unwrap();
+    write_replace_at(&link, b"NEW").unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"KEEP", "软链目标不得被写穿");
+    assert_eq!(std::fs::read(&link).unwrap(), b"NEW", "rename 应替换链目录项");
+    assert!(
+        std::fs::symlink_metadata(&link).unwrap().file_type().is_file(),
+        "落盘结果必须是普通文件而非软链"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn r37_unique_file_name_fallback_stays_unique() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/mail/mod.rs"
+    ))
+    .expect("mail/mod.rs 可读");
+    let body = src
+        .split("fn unique_file_name(")
+        .nth(1)
+        .expect("unique_file_name 必须存在")
+        .split("/// 复制源邮件的全部附件")
+        .next()
+        .expect("unique_file_name 函数体必须闭合");
+    assert!(
+        body.contains("nanos"),
+        "兜底名必须带时间戳，不能把已知占用名交给 create_new：{body}"
+    );
+    assert!(
+        !body.contains("format!(\"{stem}-{}{ext}\", used.len() + 1)"),
+        "不得退回未查重的兜底名：{body}"
+    );
+}
+
+#[test]
+fn r37_preview_kind_ignores_mime_parameters() {
+    assert_eq!(preview_kind_of("text/html; charset=utf-8", "x.html"), "");
+    assert_eq!(preview_kind_of("TEXT/HTML", "x.html"), "");
+    assert_eq!(preview_kind_of("text/plain; charset=utf-8", "x.txt"), "text");
+    assert_eq!(preview_kind_of("application/pdf; name=x.pdf", "x.pdf"), "pdf");
+}
+
+#[test]
+fn r37_os_safe_name_windows_reserved_variants() {
+    assert_eq!(os_safe_name("CONIN$.txt", true), "CONIN$_.txt");
+    assert_eq!(os_safe_name("CONOUT$.log", true), "CONOUT$_.log");
+    assert_eq!(os_safe_name("CLOCK$.dat", true), "CLOCK$_.dat");
+    assert_eq!(os_safe_name("CON .txt", true), "CON_ .txt");
+    assert_eq!(os_safe_name("LPT9.log", true), "LPT9_.log");
+    assert_eq!(os_safe_name("COM0.log", true), "COM0.log");
 }
 
 /// A4 全部另存：目录不存在 / 无附件 的错误路径

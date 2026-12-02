@@ -1687,22 +1687,65 @@ var MBX_INLINE_IMG_LIMIT = 2 * 1024 * 1024;
 // 后续校验（mbxComposePrecheck）/定时发送 capture 都可能 preventDefault，
 // 请求不会发出，编辑器却被换成占位文本，图片永久丢失。改为按 form 暂存，
 // 只有 htmx:afterRequest 确认请求真实结束后才落地编辑器。
-var MBX_INLINE_PREPARE = [];
+// R37 P1：准备结果必须绑定**请求实例**（xhr），不能只按 form 去重。
+// autosave 与发送/存草稿交错时，A 的响应可能先于 B 到达；按 form 取会把 B
+// 的准备数据套到 A 的响应上，B 失败后新图已被错误占位、永久丢失。
+var MBX_INLINE_PREPARE = new WeakMap();
+
+function mbxInlineTagStart(lower, cursor) {
+    var img = lower.indexOf('<img', cursor);
+    var image = lower.indexOf('<image', cursor);
+    if (img < 0) return image;
+    if (image < 0) return img;
+    return img < image ? img : image;
+}
+
+function mbxInlineTagEnd(text, start, lower) {
+    var prefix = lower.slice(start, start + 6) === '<image' ? 6 : 4;
+    var quote = '';
+    for (var j = start + prefix; j < text.length; j++) {
+        var ch = lower.charAt(j);
+        if (quote) {
+            if (ch === quote) quote = '';
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+        } else if (ch === '>') {
+            return j + 1;
+        }
+    }
+    return -1;
+}
+
+function mbxInlineDataUrl(tag) {
+    // 与 Rust 侧 replace_cid_src 同口径：跳过引号内 '>'，兼容 <image> 与单引号/无引号。
+    var m = tag.match(/(?:^|\s)src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    if (!m) return null;
+    var uri = m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]);
+    var d = uri.match(/^data:(image\/[a-z0-9.+-]+);base64,(.*)$/i);
+    return d ? { mime: d[1], data: d[2] } : null;
+}
 
 function mbxExtractOversizedInlineImages(html) {
     var converted = [];
-    var out = html.replace(/<img[^>]*src="(data:image\/[^"]+)"[^>]*>/gi, function (tag, uri) {
-        // data:<mime>;base64,<payload>
-        var m = uri.match(/^data:(image\/[a-z0-9.+-]+);base64,(.*)$/i);
-        if (!m) return tag;
-        var payload = m[2];
-        // base64 长度 ≈ 字节 * 4/3
-        var approxBytes = Math.floor(payload.length * 3 / 4);
-        if (approxBytes < MBX_INLINE_IMG_LIMIT) return tag;
-        var ext = (m[1].split('/')[1] || 'png').split('+')[0];
-        converted.push({ name: 'image.' + ext, mime: m[1], data: payload });
-        return mbxInlinePlaceholder('image.' + ext);
-    });
+    var out = '';
+    var lower = html.toLowerCase();
+    var cursor = 0;
+    while (cursor < html.length) {
+        var rel = mbxInlineTagStart(lower, cursor);
+        if (rel < 0) { out += html.slice(cursor); break; }
+        var end = mbxInlineTagEnd(html, rel, lower);
+        if (end < 0) { out += html.slice(cursor); break; }
+        var tag = html.slice(rel, end);
+        var parsed = mbxInlineDataUrl(tag);
+        if (parsed && Math.floor(parsed.data.length * 3 / 4) >= MBX_INLINE_IMG_LIMIT) {
+            var ext = (parsed.mime.split('/')[1] || 'png').split('+')[0];
+            converted.push({ name: 'image.' + ext, mime: parsed.mime, data: parsed.data });
+            out += html.slice(cursor, rel) + mbxInlinePlaceholder('image.' + ext);
+        } else {
+            out += html.slice(cursor, end);
+        }
+        cursor = end;
+    }
     return { html: out, converted: converted, original: html };
 }
 
@@ -1731,11 +1774,13 @@ function mbxPrepareInlineImages() {
     return mbxExtractOversizedInlineImages(mbxEditor.getHtml());
 }
 
-function mbxRememberInlinePreparation(form, prepared) {
-    // 同一 form 的取消请求会留下旧条目；下次请求先清掉，绝不跨请求误用
-    MBX_INLINE_PREPARE = MBX_INLINE_PREPARE.filter(function (e) { return e.form !== form; });
+function mbxRememberInlinePreparation(xhr, prepared) {
+    // 绑定 xhr 实例：同一 form 的两次请求互不覆盖，响应只认自己的准备数据
+    if (!xhr) return;
     if (prepared && prepared.converted.length > 0) {
-        MBX_INLINE_PREPARE.push({ form: form, prepared: prepared });
+        MBX_INLINE_PREPARE.set(xhr, prepared);
+    } else {
+        MBX_INLINE_PREPARE.delete(xhr);
     }
 }
 
@@ -1766,22 +1811,9 @@ function mbxDropKnownInlineImages(html, converted) {
         var cursor = 0;
         var rebuilt = '';
         while (cursor < out.length) {
-            var rel = lower.indexOf('<img', cursor);
+            var rel = mbxInlineTagStart(lower, cursor);
             if (rel < 0) break;
-            // 与 Rust 侧 replace_cid_src 同口径：跳过引号内的 '>'
-            var quote = '';
-            var end = -1;
-            for (var j = rel + 4; j < lower.length; j++) {
-                var ch = lower.charAt(j);
-                if (quote) {
-                    if (ch === quote) quote = '';
-                } else if (ch === '"' || ch === "'") {
-                    quote = ch;
-                } else if (ch === '>') {
-                    end = j + 1;
-                    break;
-                }
-            }
+            var end = mbxInlineTagEnd(out, rel, lower);
             if (end < 0) {
                 rebuilt += out.slice(cursor);
                 cursor = out.length;
@@ -1803,24 +1835,29 @@ function mbxDropKnownInlineImages(html, converted) {
 
 function mbxApplyInlinePreparation(ev) {
     var detail = ev.detail || {};
-    var form = mbxComposeForm(detail.elt);
-    if (!form) return;
-    var idx = -1;
-    for (var i = 0; i < MBX_INLINE_PREPARE.length; i++) {
-        if (MBX_INLINE_PREPARE[i].form === form) { idx = i; break; }
+    var xhr = detail.xhr;
+    // R37：只认本次 xhr 的准备数据；匹配不到就彻底不碰编辑器/提示。
+    if (!xhr || !MBX_INLINE_PREPARE.has(xhr)) return;
+    var entry = MBX_INLINE_PREPARE.get(xhr);
+    MBX_INLINE_PREPARE.delete(xhr);
+    // R37 P3：上次成功的提示不能残留到本次失败，否则用户误以为新图已落附件。
+    var oldNote = document.querySelector('.compose-note-inline');
+    if (oldNote) {
+        if (typeof oldNote.remove === 'function') oldNote.remove();
+        else if (oldNote.parentNode) oldNote.parentNode.removeChild(oldNote);
     }
-    if (idx < 0) return;
-    var entry = MBX_INLINE_PREPARE.splice(idx, 1)[0];
     // 取消/后端失败都没落附件，必须保留原图；只有真实成功响应才替换编辑器。
-    if (!mbxInlineWriteSucceeded(detail.xhr)) return;
-    if (!entry.prepared.converted.length || !mbxEditor) return;
+    if (!mbxInlineWriteSucceeded(xhr)) return;
+    if (!entry.converted.length || !mbxEditor) return;
     var current = mbxEditor.getHtml();
     // 只把本次已落为附件的原图换成占位；在途新文字/新图原样保留。
-    var next = mbxDropKnownInlineImages(current, entry.prepared.converted);
-    if (next !== current) mbxEditor.setHtml(next);
+    var next = mbxDropKnownInlineImages(current, entry.converted);
+    // 本次转换的图片已不在编辑器（被用户删除/被其他请求替换）就不要再报成功
+    if (next === current) return;
+    mbxEditor.setHtml(next);
     var note = document.querySelector('.compose-note-inline') || document.createElement('div');
     note.className = 'compose-note ok compose-note-inline';
-    note.innerHTML = MBX_IC.check + ' ' + entry.prepared.converted.length + ' 张超过 2MB 的内嵌图片已转为附件';
+    note.innerHTML = MBX_IC.check + ' ' + entry.converted.length + ' 张超过 2MB 的内嵌图片已转为附件';
     var card = document.querySelector('.compose-card');
     if (card) card.insertBefore(note, card.firstChild);
 }
@@ -1831,7 +1868,7 @@ document.body.addEventListener('htmx:configRequest', function (ev) {
     var hidden = document.getElementById('body-html');
     if (mbxEditor && form && hidden && form.contains(hidden) && detail.parameters) {
         var prepared = mbxPrepareInlineImages();
-        mbxRememberInlinePreparation(form, prepared);
+        mbxRememberInlinePreparation(detail.xhr, prepared);
         if (prepared.converted.length > 0) {
             detail.parameters['inline_images'] = JSON.stringify(prepared.converted);
         } else {

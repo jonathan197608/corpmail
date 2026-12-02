@@ -1461,11 +1461,8 @@ fn email_export_eml(state: &AppState, req: &Req) -> Resp {
             html_escape(msg)
         ))
     };
-    if let Err(e) = mail::guard_save_dest(state, &dest) {
-        return toast("err", &e);
-    }
     match mail::eml::build_eml_report(state, id) {
-        Ok(eml) => match std::fs::write(&dest, &eml.bytes) {
+        Ok(eml) => match mail::write_dest_replacing(state, &dest, &eml.bytes) {
             Ok(()) => {
                 if eml.skipped_attachments > 0 {
                     toast(
@@ -1505,11 +1502,8 @@ fn email_export_md(state: &AppState, req: &Req) -> Resp {
             html_escape(msg)
         ))
     };
-    if let Err(e) = mail::guard_save_dest(state, &dest) {
-        return toast("err", &e);
-    }
     match mail::md::build_md(state, id) {
-        Ok(text) => match std::fs::write(&dest, text) {
+        Ok(text) => match mail::write_dest_replacing(state, &dest, text.as_bytes()) {
             Ok(()) => toast("ok", &format!("已导出到 {dest}")),
             Err(e) => toast("err", &format!("写入失败：{e}")),
         },

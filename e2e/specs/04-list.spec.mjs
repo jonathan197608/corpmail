@@ -24,16 +24,19 @@ import {
 //      关闭 = 再点同一项；图标全面 SVG 化（筛选/收取按钮等）
 const subjectOf = async (row) => row.$('.mr-subject').getText()
 
-// R36：ui:// 整页导航首帧可能仍是旧 DOM，waitBoot()+waitMailRows() 只证明
-// 「有行」，不证明排序已换入；B7 曾读到上一页 date_desc 首行「会议纪要」。
-async function waitSort(value) {
+// R36/R37：ui:// 整页导航首帧可能仍是旧 DOM。只校验 select 值在同值导航时
+// 会 fail-open；必须同时等首行特征文案，证明目标排序的行集合真换入。
+async function waitSort(value, firstSubject) {
   await browser.waitUntil(async () => {
     try {
-      return (await $('select[name="sort"]').getValue()) === value
+      if ((await $('select[name="sort"]').getValue()) !== value) return false
+      const first = await $('.mail-row .mr-subject')
+      if (!first) return false
+      return (await first.getText()).includes(firstSubject)
     } catch (_e) {
       return false
     }
-  }, { timeout: 20000, timeoutMsg: `列表排序未切到 ${value}` })
+  }, { timeout: 20000, timeoutMsg: `列表排序未切到 ${value} 或首行未换入` })
 }
 
 /** 列表顶栏 ⋯ 菜单里点一项（会整页导航） */
@@ -110,14 +113,14 @@ describe('04 列表筛选与批量操作', () => {
   it('B7 排序：date_asc 首行为最早邮件，subject_asc 首行为「会议纪要」', async () => {
     await goto('/?sort=date_asc')
     await waitBoot()
-    await waitSort('date_asc') // R36：等目标排序真换入，别读旧 DOM
+    await waitSort('date_asc', '欢迎使用') // R37：等排序值与首行一起换入
     await waitMailRows() // T4：断首行前等行挂载
     expect(await subjectOf(await $$('.mail-row')[0])).toContain('欢迎使用')
     await shot('列表-最早优先')
 
     await goto('/?sort=subject_asc')
     await waitBoot()
-    await waitSort('subject_asc') // R36
+    await waitSort('subject_asc', '会议纪要') // R37
     await waitMailRows() // T4
     expect(await subjectOf(await $$('.mail-row')[0])).toContain('会议纪要')
     await shot('列表-按主题排序')

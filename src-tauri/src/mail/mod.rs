@@ -2396,13 +2396,20 @@ fn os_safe_name(name: &str, windows: bool) -> String {
     // Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）不能作文件名，
     // 即使带扩展名也会被 OS 拒绝。外部可控的 MIME filename 可能恰为 CON.txt，
     // 「全部另存」会静默跳过；在基名后加下划线消除保留性。
-    let base = trimmed.split('.').next().unwrap_or("");
+    // R37：基名先去尾空格/点，再匹配保留设备名（CON .txt 在 Windows 仍保留）。
+    let base = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.']);
     let base_upper = base.to_ascii_uppercase();
-    let reserved = matches!(base_upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (base_upper.len() == 4
-            && (base_upper.starts_with("COM") || base_upper.starts_with("LPT"))
-            && base_upper.as_bytes()[3].is_ascii_digit()
-            && base_upper.as_bytes()[3] != b'0');
+    let reserved = matches!(
+        base_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || (base_upper.len() == 4
+        && (base_upper.starts_with("COM") || base_upper.starts_with("LPT"))
+        && base_upper.as_bytes()[3].is_ascii_digit()
+        && base_upper.as_bytes()[3] != b'0');
     if reserved {
         format!("{base}_{}", &trimmed[base.len()..])
     } else {
@@ -2478,7 +2485,13 @@ pub fn inline_image_mime(mime: &str) -> bool {
 /// （真实邮件附件头常不规范）；text/html 与 image/svg+xml 归入不可预览
 /// （内嵌渲染会执行脚本）
 fn preview_kind_of(mime: &str, filename: &str) -> &'static str {
-    let m = mime.trim().to_ascii_lowercase();
+    // R37：MIME 参数不得参与精确比较，否则 `text/html; charset=utf-8` 会误判为可预览 text。
+    let m = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if m.is_empty() || m == "application/octet-stream" {
         let ext = filename
             .rsplit('.')
@@ -3433,6 +3446,62 @@ pub fn guard_save_dest(state: &AppState, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// R37：同目录 O_EXCL 创建 + write_all。写失败时删除本次新建的残缺文件，
+/// 避免半截文件长期占用去重名（与附件入库的 written 清单同口径）。
+fn write_new_at(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(err) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// R37：原子替换写入。guard_save_dest 只覆盖检查时刻，`std::fs::write` 是
+/// O_TRUNC 且跟随软链；在目标同目录用 O_EXCL 临时文件写满后 rename，rename
+/// 作用于目录项，目标即使被竞态换成软链也只替换链本身，不会写穿链目标。
+pub(crate) fn write_replace_at(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for _ in 0..64 {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".corpmail-{}-{}-{}.tmp", std::process::id(), nanos, seq));
+        match write_new_at(&tmp, bytes) {
+            Ok(()) => {
+                if let Err(err) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法创建唯一临时文件",
+    ))
+}
+
+/// 另存/导出统一落盘入口：先过白名单，再原子替换。单文件另存保留覆盖语义，
+/// 但不再给软链留检查→写入窗口。
+pub fn write_dest_replacing(state: &AppState, dest: &str, bytes: &[u8]) -> Result<(), String> {
+    guard_save_dest(state, dest)?;
+    write_replace_at(Path::new(dest), bytes).map_err(|err| err.to_string())
+}
+
 /// 路径 `target` 是否位于 `root` 之下（含相等；两侧均已小写归一），分隔符
 /// 参数化以便 macOS 上以 `sep='\'` 走 Windows 形态的纯函数单测（A14）
 fn path_within_sep(target: &str, root: &str, sep: char) -> bool {
@@ -3634,8 +3703,8 @@ pub fn save_attachment_to(
     // 本身就无后缀（发件端截断/客户端不写）——按原名后缀 → MIME → .bin 补齐，
     // 保证落盘文件能被系统按类型关联打开。补全后路径才是真正写入目标
     let dest = with_inferred_ext(dest, &view.filename, &view.mime);
-    guard_save_dest(state, &dest)?;
-    std::fs::write(&dest, &bytes).map_err(|err| format!("另存失败：{err}"))?;
+    // R37：guard 与 std::fs::write 之间的竞态软链可写穿白名单；统一走原子替换。
+    write_dest_replacing(state, &dest, &bytes).map_err(|err| format!("另存失败：{err}"))?;
     Ok(dest)
 }
 
@@ -3706,24 +3775,28 @@ pub fn save_all_attachments(
         // 文件名只取 basename（历史脏数据/恶意名不得穿越目录），并按 MIME
         // 补后缀（附件无后缀时落盘后无法关联应用打开）
         let base = save_name_of(&filename, &mime);
-        let name = unique_file_name(dir, &base, &used);
+        let mut name = unique_file_name(dir, &base, &used);
         used.push(name.clone());
-        let target = dir.join(&name);
+        let mut target = dir.join(&name);
         // R35 P2：目标目录过了白名单不代表目录内每个名字都安全——若同名位置
         // 是（含悬空）符号链接，exists() 为 false 会让 std::fs::write 跟着
         // 链写到目录外。逐文件也走 guard_save_dest（含 symlink_metadata 拒链）。
         guard_save_dest(state, &target.to_string_lossy())?;
-        // R36：guard 与写入之间仍可能被换成软链；与附件入库同口径用
-        // create_new(true)（O_EXCL）原子创建，竞态置入目录项时直接失败而不是覆盖。
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map_err(|err| format!("写入「{name}」失败：{err}"))?;
-            file.write_all(&bytes)
-                .map_err(|err| format!("写入「{name}」失败：{err}"))?;
+        // R36/R37：O_EXCL 原子创建；R37 补 EEXIST 重试——名字判定与 create_new
+        // 之间仍可能被占用，直接上抛会让整批另存中止（旧 std::fs::write 会覆盖）。
+        let mut attempt = 0usize;
+        loop {
+            match write_new_at(&target, &bytes) {
+                Ok(()) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 7 => {
+                    attempt += 1;
+                    name = unique_file_name(dir, &base, &used);
+                    used.push(name.clone());
+                    target = dir.join(&name);
+                    guard_save_dest(state, &target.to_string_lossy())?;
+                }
+                Err(err) => return Err(format!("写入「{name}」失败：{err}")),
+            }
         }
         saved += 1;
     }
@@ -3751,7 +3824,12 @@ fn unique_file_name(dir: &Path, filename: &str, used: &[String]) -> String {
             return cand;
         }
     }
-    format!("{stem}-{}{ext}", used.len() + 1)
+    // R37：兜底名也必须查重，否则 create_new(true) 会因 EEXIST 让整批另存失败。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{stem}-{}-{nanos}{ext}", used.len() + 1)
 }
 
 /// 复制源邮件的全部附件到目标邮件（转发用；附件独立成行、独立文件，互不影响）。

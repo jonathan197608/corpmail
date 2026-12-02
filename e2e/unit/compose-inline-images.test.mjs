@@ -22,6 +22,7 @@ function harness(
     const listeners = {};
     const notes = [];
     const hidden = { value: '' };
+    let note = null;
     const card = {
         firstChild: null,
         insertBefore: (node) => notes.push(node.textContent || node.innerHTML),
@@ -40,13 +41,23 @@ function harness(
         matches: (sel) => sel === 'button[hx-post="/compose/send"]',
     };
     const elt = trigger === 'button' ? button : form;
+    const xhr = {};
     const ctx = vm.createContext({
+        WeakMap,
         mbxEditor: editor,
         MBX_IC: { check: '✓' },
         document: {
             getElementById: (id) => (id === 'body-html' ? hidden : null),
-            querySelector: (sel) => (sel === '.compose-card' ? card : null),
-            createElement: () => ({ className: '', innerHTML: '', textContent: '' }),
+            querySelector: (sel) => {
+                if (sel === '.compose-card') return card;
+                if (sel === '.compose-note-inline') return note;
+                return null;
+            },
+            createElement: () => {
+                const el = { className: '', innerHTML: '', textContent: '', parentNode: card };
+                el.remove = () => { note = null; };
+                return el;
+            },
             body: {
                 addEventListener: (type, fn) => {
                     (listeners[type] ||= []).push(fn);
@@ -60,18 +71,26 @@ function harness(
     vm.runInContext(APP_JS.slice(start, end), ctx);
     // 测试用小阈值，避免真的造 2MB 字符串
     ctx.MBX_INLINE_IMG_LIMIT = 16;
-    return {
-        editor, form, hidden, notes, listeners, elt,
-        config: (params = {}) => {
-            listeners['htmx:configRequest'][0]({ detail: { elt, parameters: params } });
+    const api = {
+        editor, form, hidden, notes, listeners, elt, xhr,
+        noteText: () => (note ? note.innerHTML : ''),
+        config: (params = {}, target = xhr) => {
+            listeners['htmx:configRequest'][0]({ detail: { elt, xhr: target, parameters: params } });
             return params;
         },
-        after: (status, responseText = '') => {
+        after: (status, responseText = '', target = xhr) => {
             listeners['htmx:afterRequest'][0]({
-                detail: { elt, xhr: { status, responseText } },
+                detail: { elt, xhr: Object.assign(target, { status, responseText }) },
             });
         },
     };
+    // 成功分支生成的 note 要能被下一次失败分支清除，模拟真实 DOM。
+    const originalInsert = card.insertBefore;
+    card.insertBefore = (node) => {
+        note = node;
+        originalInsert(node);
+    };
+    return api;
 }
 
 test('configRequest 只算参数，不提前改编辑器', () => {
@@ -150,6 +169,43 @@ test('发送按钮触发路径也注入参数，并只替换本次已落附件�
     h.after(200, '');
     assert.equal(h.editor.html.includes('data:image/png;base64,'), false);
     assert.match(h.editor.html, /图片超过 2MB/);
+});
+
+test('交错请求按 xhr 实例隔离，后请求失败不会错替新图', () => {
+    const h = harness();
+    const a = {};
+    const b = {};
+    h.config({}, a);
+    h.editor.setHtml('<p>补充</p><img src="data:image/png;base64,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB">');
+    h.config({}, b);
+    h.after(200, '', a);
+    assert.ok(h.editor.html.includes('BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'), 'A 的响应不得替换 B 的新图');
+    assert.equal(h.notes.length, 0, 'A 的图片已被用户删除，不得假报成功');
+    h.after(500, '', b);
+    assert.ok(h.editor.html.includes('BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'), 'B 失败后新图必须仍在编辑器');
+    assert.equal(h.notes.length, 0);
+});
+
+test('src 前属性值含 > 时大图仍被剥离（提取与落地同口径）', () => {
+    const h = harness('<img alt="a>b" src="data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">');
+    const params = h.config();
+    assert.match(params.inline_images, /image\.png/, '引号内 > 不能截断 img 标签解析');
+    assert.match(params.body_html, /已转为附件/);
+    h.after(200, '');
+    assert.equal(h.editor.html.includes('data:image/png;base64,'), false);
+    assert.match(h.editor.html, /图片超过 2MB/);
+});
+
+test('下一次请求失败时清除上次成功提示', () => {
+    const h = harness();
+    h.config();
+    h.after(200, '');
+    assert.match(h.noteText(), /已转为附件/);
+    h.editor.setHtml('<img src="data:image/png;base64,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB">');
+    h.config();
+    h.after(500, '');
+    assert.equal(h.noteText(), '', '失败不得残留"已转为附件"提示');
+    assert.ok(h.editor.html.includes('BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'), '失败保留原图');
 });
 
 test('两个处理器都注册在 body 上（接线不得漏）', () => {

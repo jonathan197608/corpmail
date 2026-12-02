@@ -106,7 +106,10 @@ def main():
         result = subprocess.run(argv, cwd=ROOT / cwd, capture_output=True, text=True)
         output = result.stdout + result.stderr
         killed = result.returncode != 0
-        if killed and ("could not compile" in result.stderr or "\nerror[E" in result.stderr):
+        if killed and any(marker in result.stderr for marker in (
+            "could not compile", "\nerror[E", "failed to run custom build command",
+            "linking with", "error: could not find native static library",
+        )):
             print(f"[result] {name}: INVALID（编译失败不算 KILL）", file=sys.stderr)
             print(output[-2000:], file=sys.stderr)
             return 2

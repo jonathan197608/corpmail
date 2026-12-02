@@ -35,17 +35,17 @@ MUTATIONS = {
     "inline_sethtml_in_config": (
         "ui-dist/app.js",
         """        var prepared = mbxPrepareInlineImages();
-        mbxRememberInlinePreparation(form, prepared);""",
+        mbxRememberInlinePreparation(detail.xhr, prepared);""",
         """        var prepared = mbxPrepareInlineImages();
         mbxEditor.setHtml(prepared.html);
-        mbxRememberInlinePreparation(form, prepared);""",
+        mbxRememberInlinePreparation(detail.xhr, prepared);""",
         node_test("compose-inline-images.test.mjs"),
     ),
     # P1：后端失败也替换编辑器，图片没落附件先丢
     "inline_success_guard_removed": (
         "ui-dist/app.js",
-        """    if (!mbxInlineWriteSucceeded(detail.xhr)) return;""",
-        """    if (false && !mbxInlineWriteSucceeded(detail.xhr)) return;""",
+        """    if (!mbxInlineWriteSucceeded(xhr)) return;""",
+        """    if (false && !mbxInlineWriteSucceeded(xhr)) return;""",
         node_test("compose-inline-images.test.mjs"),
     ),
     # P2：侧栏占位状态条不再继承收件中，用户一刷新就误放开按钮
@@ -110,7 +110,10 @@ def main():
         result = subprocess.run(argv, cwd=ROOT / cwd, capture_output=True, text=True)
         output = result.stdout + result.stderr
         killed = result.returncode != 0
-        if killed and ("could not compile" in result.stderr or "\nerror[E" in result.stderr):
+        if killed and any(marker in result.stderr for marker in (
+            "could not compile", "\nerror[E", "failed to run custom build command",
+            "linking with", "error: could not find native static library",
+        )):
             print(f"[result] {name}: INVALID（编译失败不算 KILL）", file=sys.stderr)
             print(output[-2000:], file=sys.stderr)
             return 2

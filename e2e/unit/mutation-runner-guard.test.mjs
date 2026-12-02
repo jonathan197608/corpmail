@@ -12,11 +12,23 @@ const E2E = path.join(here, '..');
 
 test('所有变异脚本都拒绝把编译失败算作 KILL', () => {
     const scripts = readdirSync(E2E).filter((n) => /^mutation-r\d+\.py$/.test(n));
-    assert.ok(scripts.length >= 10, `应覆盖已落库变异脚本，实际 ${scripts.length}`);
+    assert.ok(scripts.length >= 11, `应覆盖已落库变异脚本，实际 ${scripts.length}`);
     for (const name of scripts) {
         const src = readFileSync(path.join(E2E, name), 'utf8');
-        assert.match(src, /could not compile/, `${name} 缺少编译失败识别`);
-        assert.match(src, /INVALID/, `${name} 缺少 INVALID 出口`);
+        assert.match(
+            src,
+            /if killed and any\(marker in result\.stderr for marker in \(/,
+            `${name} 必须在 killed 分支检查 result.stderr，不能只看 stdout`,
+        );
+        assert.match(src, /"could not compile"/, `${name} 缺少编译错误识别`);
+        assert.match(
+            src,
+            /"failed to run custom build command"/,
+            `${name} 缺少 build-script 失败识别`,
+        );
+        assert.match(src, /"linking with"/, `${name} 缺少链接失败识别`);
+        assert.match(src, /INVALID（编译失败不算 KILL）/, `${name} 缺少 INVALID 出口`);
+        assert.match(src, /return 2/, `${name} 的 INVALID 必须以 2 退出`);
     }
 });
 

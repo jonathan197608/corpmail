@@ -27,7 +27,7 @@ MUTATIONS = {
     # P2：在途编辑时整段跳过替换，原图留在编辑器 → autosave 补发重复落附件
     "inline_inflight_duplicate_attachment": (
         "ui-dist/app.js",
-        """    var next = mbxDropKnownInlineImages(current, entry.prepared.converted);""",
+        """    var next = mbxDropKnownInlineImages(current, entry.converted);""",
         """    var next = current;""",
         node_test("compose-inline-images.test.mjs"),
     ),
@@ -41,18 +41,16 @@ MUTATIONS = {
     # P2：guard 后退回 std::fs::write 语义，竞态软链可写穿/覆盖目录项
     "save_all_create_new_removed": (
         "src-tauri/src/mail/mod.rs",
-        """            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)""",
-        """            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&target)""",
+        """        .write(true)
+        .create_new(true)
+        .open(path)?;""",
+        """        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;""",
         ("src-tauri", [
             os.path.expanduser("~/.cargo/bin/cargo"),
-            "test", "--lib", "--offline", "r36_save_all_attachments_uses_create_new",
+            "test", "--lib", "--offline", "r37_write_new_at_uses_create_new",
             "--", "--test-threads=1",
         ]),
     ),
@@ -77,7 +75,10 @@ def main():
         result = subprocess.run(argv, cwd=ROOT / cwd, capture_output=True, text=True)
         output = result.stdout + result.stderr
         killed = result.returncode != 0
-        if killed and ("could not compile" in result.stderr or "\nerror[E" in result.stderr):
+        if killed and any(marker in result.stderr for marker in (
+            "could not compile", "\nerror[E", "failed to run custom build command",
+            "linking with", "error: could not find native static library",
+        )):
             print(f"[result] {name}: INVALID（编译失败不算 KILL）", file=sys.stderr)
             print(output[-2000:], file=sys.stderr)
             return 2

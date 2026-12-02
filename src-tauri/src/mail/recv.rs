@@ -805,10 +805,21 @@ fn header_fields(part: &mailparse::ParsedMail) -> HeaderFields {
         .unwrap_or_default();
     // 显示名兜底：addrparse 对未编码 GBK 显示名退 Latin-1；主题路径已有的
     // GB18030 重解码同样适用于 From 头（仅在疑似 mojibake 且解出 CJK 时采纳）。
-    let from_name = if looks_mojibake(&from_name) && !from_name.chars().any(is_cjk) {
+    // R37：显示名里既有正确 CJK 又有跨词切分中文时，addrparse 会原样留下
+    // encoded-word（或产出 U+FFFD）。旧门禁 `!any(is_cjk)` 两者都放弃。
+    // 只取解码结果中 `<` 之前的显示名，避免把地址带进来。
+    let from_name = if looks_mojibake(&from_name) || from_name.contains("=?") {
         from_header
-            .map(decode_header_value)
-            .filter(|v| v != &from_name)
+            .map(|h| {
+                let decoded = decode_header_value(h);
+                decoded
+                    .split('<')
+                    .next()
+                    .unwrap_or(&decoded)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|v| !v.is_empty() && v != &from_name)
             .unwrap_or(from_name)
     } else {
         from_name
@@ -986,7 +997,21 @@ fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
                 }
                 None => group = Some((cs_lower, enc_upper, bytes, 1)),
             }
-            rest = payload_encoded[end + 2..].trim_start();
+            // R37：相邻 encoded-word 之间的 LWS 必须忽略；encoded-word 与普通文本
+            // 之间的空格是有意义的（如 `中文 (2024)`），结算当前词后补回一个空格。
+            let after_word = &payload_encoded[end + 2..];
+            let trimmed = after_word.trim_start();
+            if !after_word.is_empty()
+                && trimmed.len() != after_word.len()
+                && !trimmed.starts_with("=?")
+            {
+                if let Some((cs, _, payload, count)) = group.take() {
+                    out.push_str(&decode_payload(&cs, &payload)?);
+                    merged |= count >= 2;
+                }
+                out.push(' ');
+            }
+            rest = trimmed;
         } else {
             // 普通文本：先结算当前词组，再原样保留这段文本
             if let Some((cs, _, payload, count)) = group.take() {

@@ -138,6 +138,19 @@ test('R32 收信页模板 .sfield 字段数须精确为 4（防护栏阈值过�
     assert.equal(count, 4, '收信页须恰好 4 个 .sfield 字段（R32 起精确计数）');
 });
 
+test('R37 waitSort 必须同时校验排序值与首行特征，防止同值导航读旧 DOM', () => {
+    const src = read('e2e/specs/04-list.spec.mjs');
+    const start = src.indexOf('async function waitSort');
+    assert.ok(start >= 0, 'waitSort 必须存在');
+    const fn = src.slice(start, src.indexOf('/** 列表顶栏', start));
+    assert.match(fn, /select\[name="sort"\]/, '须校验排序值');
+    assert.match(fn, /\.mail-row \.mr-subject/, '须校验首行主题');
+    assert.match(fn, /firstSubject/, '首行特征必须由调用方传入');
+    const b7 = src.slice(src.indexOf("it('B7"), src.indexOf("it('B8"));
+    assert.match(b7, /waitSort\('date_asc', '欢迎使用'\)/);
+    assert.match(b7, /waitSort\('subject_asc', '会议纪要'\)/);
+});
+
 test('R23 T2 第二组几何循环与 templates 块也须有 stale-DOM 守卫', () => {
     const src = read('e2e/specs/03-settings.spec.mjs');
     // 第二组 receive/sync 循环

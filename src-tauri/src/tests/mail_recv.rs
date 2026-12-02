@@ -146,8 +146,20 @@ fn decode_subject_joins_adjacent_encoded_words_split_multibyte() {
     // 全是相邻词」前提不成立就整体放弃合并，跨词字节仍解成 U+FFFD。
     let raw6 = b"Subject: =?UTF-8?B?5Lg=?= =?UTF-8?B?reaWhw==?= (2024)\r\n\r\n".to_vec();
     let out6 = header_fields(&mailparse::parse_mail(&raw6).unwrap()).subject;
-    assert_eq!(out6, "中文(2024)", "混合普通文本仍须合并跨词字节：{out6}");
+    assert_eq!(out6, "中文 (2024)", "混合普通文本仍须合并跨词字节并保留尾巴空格：{out6}");
     assert!(!out6.contains('\u{fffd}'), "不得出现替换符：{out6}");
+    // R37：单词后接普通文本同样保留分隔空格；相邻词之间仍不得插入空格。
+    let raw6b = b"Subject: =?UTF-8?B?5Lit5paH?= (2024)\r\n\r\n".to_vec();
+    assert_eq!(
+        header_fields(&mailparse::parse_mail(&raw6b).unwrap()).subject,
+        "中文 (2024)"
+    );
+    let raw6c = b"Subject: =?UTF-8?B?5Lg=?=   =?UTF-8?B?reaWhw==?=\r\n\r\n".to_vec();
+    assert_eq!(
+        header_fields(&mailparse::parse_mail(&raw6c).unwrap()).subject,
+        "中文",
+        "相邻 encoded-word 之间的空白必须忽略"
+    );
     let raw7 = b"Subject: Re: =?UTF-8?Q?=E4=B8?= =?UTF-8?Q?=AD=E6=96=87?=\r\n\r\n".to_vec();
     let out7 = header_fields(&mailparse::parse_mail(&raw7).unwrap()).subject;
     assert_eq!(out7, "Re: 中文", "前置普通文本须保留且跨词合并：{out7}");
@@ -158,6 +170,23 @@ fn decode_subject_joins_adjacent_encoded_words_split_multibyte() {
         out8.contains('中') && out8.contains('文') && out8.contains("hi"),
         "夹文本的常规多词头须正常解码并保留文本：{out8}"
     );
+}
+
+/// R37：From 显示名混合正确 CJK 与跨 encoded-word 切分的中文时，
+/// 旧 `!any(is_cjk)` 门禁会放弃重解码，U+FFFD 残留在联系人/详情页。
+#[test]
+fn r37_from_name_mixed_cjk_and_split_words_has_no_replacement_char() {
+    let raw = b"From: \xE5\xBC\xA0 =?UTF-8?B?5Lg=?= =?UTF-8?B?reaWhw==?= <a@x.com>\r\n\
+                Subject: hi\r\n\r\nbody"
+        .to_vec();
+    let m = parse_incoming(1, 1, false, None, &raw).unwrap();
+    assert!(m.from_name.contains("中文"), "跨词中文须合并：{}", m.from_name);
+    assert!(
+        !m.from_name.contains('\u{FFFD}'),
+        "不得残留替换符：{}",
+        m.from_name
+    );
+    assert_eq!(m.from_addr, "a@x.com", "重解码不得把地址带入显示名");
 }
 
 /// 存量主题 GBK 乱码修复：库内 latin1-mojibake（每字节一 U+00xx 字符）应还原，
