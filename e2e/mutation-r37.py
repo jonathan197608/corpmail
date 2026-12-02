@@ -30,7 +30,7 @@ MUTATIONS = {
     # P1：请求实例改回 form 匹配，交错响应会错配新图
     "inline_interleaved_form_key": (
         "ui-dist/app.js",
-        """    var entry = MBX_INLINE_PREPARE.get(xhr);""",
+        """    var entry = MBX_INLINE_PREPARE.get(config);""",
         """    var entry = MBX_INLINE_PREPARE.get(mbxComposeForm(detail.elt));""",
         node_test("compose-inline-images.test.mjs"),
     ),
@@ -110,12 +110,12 @@ MUTATIONS = {
     # P3：吞掉 encoded-word 与普通文本之间的有意义空格
     "rfc2047_space_dropped": (
         "src-tauri/src/mail/recv.rs",
-        """                out.push(' ');
-            }
-            rest = trimmed;""",
-        """                // R37 mutation: drop significant space
-            }
-            rest = trimmed;""",
+        """                if leading.chars().all(|c| c.is_ascii_whitespace()) {
+                    out.push(' ');
+                } else {
+                    out.push_str(leading);
+                }""",
+        """                // R38 mutation: drop significant space""",
         rust_test("decode_subject_joins_adjacent_encoded_words_split_multibyte"),
     ),
 }

@@ -166,3 +166,20 @@ test('R23 T2 第二组几何循环与 templates 块也须有 stale-DOM 守卫', 
     assert.match(tplBody, /\.settings-tabs \.stab\.on/, 'templates 块须等 tab 高亮');
     assert.match(tplBody, /tabLabels\.templates/, 'templates 块须断 templates 文案');
 });
+
+test('R38 收件状态条空闲阶段节点必须先等挂载再断言，避免 outerHTML 换入假红', () => {
+    const src = read('e2e/specs/03-settings.spec.mjs');
+    const mark = "it('收取新邮件：状态条完成";
+    const start = src.indexOf(mark);
+    assert.ok(start >= 0, '收件状态条用例必须存在');
+    const block = src.slice(start, src.indexOf("await shot('收件状态条-回到空闲')", start));
+    const assertAt = block.indexOf('expect(idle.hasErr || idle.hasNew || idle.hasDim)');
+    assert.ok(assertAt >= 0, '阶段形态正向断言必须存在');
+    const before = block.slice(0, assertAt);
+    assert.match(
+        before,
+        /waitUntil\(\s*async \(\) => browser\.execute/,
+        '断言前必须 waitUntil 等 fs-* 节点挂载，不能读首帧旧 DOM',
+    );
+    assert.match(before, /fs-err.*fs-new.*fs-dim/s, '等待条件必须覆盖三种空闲阶段形态');
+});

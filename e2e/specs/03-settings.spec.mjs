@@ -474,6 +474,16 @@ describe('03 设置与收件状态', () => {
       return seen
     })
     expect(ran).toBe(true, '收取期间 data-running 必须曾为 true（运行→空闲两段式）')
+    // R38：htmx outerHTML 换入空闲片段有一帧窗口，data-running 已翻 false
+    // 但 fs-* 阶段节点尚未挂载；立即读 DOM 会偶发假红。等三种阶段形态之一
+    // 真正出现再断言，仍是正向守卫（坏实现永远等不到而超时失败）。
+    await browser.waitUntil(
+      async () => browser.execute(() => {
+        const el = document.getElementById('fetch-status')
+        return !!(el?.querySelector('.fs-err') || el?.querySelector('.fs-new') || el?.querySelector('.fs-dim'))
+      }),
+      { timeout: 10000, timeoutMsg: '空闲态未挂载 fs-err/fs-new/fs-dim 阶段节点' },
+    )
     const idle = await browser.execute(() => {
       const el = document.getElementById('fetch-status')
       return {

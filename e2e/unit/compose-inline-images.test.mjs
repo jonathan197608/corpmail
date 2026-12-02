@@ -42,6 +42,10 @@ function harness(
     };
     const elt = trigger === 'button' ? button : form;
     const xhr = {};
+    // R38：生产契约——htmx 2.0.6 的 configRequest.detail 没有 xhr；afterRequest
+    // 的 detail 才带 xhr，并通过 requestConfig 回传 configRequest.detail 同一对象。
+    // 测试桩必须复刻该契约，否则「伪造 xhr」会再次造成假绿。
+    const requestConfigs = new Map();
     const ctx = vm.createContext({
         WeakMap,
         mbxEditor: editor,
@@ -74,13 +78,22 @@ function harness(
     const api = {
         editor, form, hidden, notes, listeners, elt, xhr,
         noteText: () => (note ? note.innerHTML : ''),
-        config: (params = {}, target = xhr) => {
-            listeners['htmx:configRequest'][0]({ detail: { elt, xhr: target, parameters: params } });
+        config: (params = {}, key = xhr) => {
+            // 真实 configRequest.detail：无 xhr。用 key 作为请求身份，落一份
+            // detail 对象；after 时以 requestConfig 回传同一实例。
+            const detail = { elt, parameters: params };
+            requestConfigs.set(key, detail);
+            listeners['htmx:configRequest'][0]({ detail });
             return params;
         },
-        after: (status, responseText = '', target = xhr) => {
+        after: (status, responseText = '', key = xhr) => {
+            const config = requestConfigs.get(key);
             listeners['htmx:afterRequest'][0]({
-                detail: { elt, xhr: Object.assign(target, { status, responseText }) },
+                detail: {
+                    elt,
+                    xhr: Object.assign(key, { status, responseText }),
+                    requestConfig: config,
+                },
             });
         },
     };
@@ -211,4 +224,60 @@ test('下一次请求失败时清除上次成功提示', () => {
 test('两个处理器都注册在 body 上（接线不得漏）', () => {
     const h = harness();
     assert.deepEqual(Object.keys(h.listeners).sort(), ['htmx:afterRequest', 'htmx:configRequest']);
+});
+
+// R38 P1：htmx 2.0.6 的 configRequest.detail 不带 xhr。钉死生产契约，
+// 避免测试桩再次伪造 xhr 造成「代码全绿、线上死链」的假绿。
+test('测试桩复刻真实 htmx 契约：configRequest 无 xhr，afterRequest 带 requestConfig', () => {
+    const h = harness();
+    let configDetail = null;
+    let afterDetail = null;
+    h.listeners['htmx:configRequest'][0].call(null, {
+        detail: { get elt() { return null; }, parameters: {} },
+    });
+    // 直接以 harness 的 config/after 路径验证字段形态
+    const params = h.config();
+    assert.ok(params);
+    // 用自定义监听器捕获真实 detail（harness 内部发出）
+    const captured = [];
+    const origConfig = h.listeners['htmx:configRequest'][0];
+    h.listeners['htmx:configRequest'][0] = (ev) => {
+        captured.push({ phase: 'config', keys: Object.keys(ev.detail) });
+        origConfig(ev);
+    };
+    const origAfter = h.listeners['htmx:afterRequest'][0];
+    h.listeners['htmx:afterRequest'][0] = (ev) => {
+        captured.push({ phase: 'after', keys: Object.keys(ev.detail) });
+        origAfter(ev);
+    };
+    h.config();
+    h.after(200, '');
+    const cfg = captured.find((c) => c.phase === 'config');
+    const aft = captured.find((c) => c.phase === 'after');
+    assert.equal(cfg.keys.includes('xhr'), false, 'configRequest.detail 不得伪造 xhr');
+    assert.ok(aft.keys.includes('xhr'));
+    assert.ok(aft.keys.includes('requestConfig'), 'afterRequest.detail 必须带 requestConfig');
+});
+
+test('下一次请求没有大图时也要清掉上次成功提示', () => {
+    const h = harness();
+    h.config();
+    h.after(200, '');
+    assert.match(h.noteText(), /已转为附件/);
+    // 编辑器已被占位替换（无大图），下一次请求匹配不到准备数据
+    h.editor.setHtml('<p>没有大图了</p>');
+    h.config();
+    h.after(200, '');
+    assert.equal(h.noteText(), '', '无图请求成功也须清除上次提示');
+});
+
+test('app.js 用 requestConfig 作请求键，configRequest 不再读 detail.xhr', () => {
+    const core = APP_JS.slice(APP_JS.indexOf(START), APP_JS.indexOf(END));
+    assert.match(core, /var config = detail\.requestConfig;/, '必须用 requestConfig 取请求实例');
+    assert.doesNotMatch(
+        core,
+        /mbxRememberInlinePreparation\(detail\.xhr/,
+        'configRequest 阶段 detail 没有 xhr，不得再按 xhr 暂存',
+    );
+    assert.doesNotMatch(core, /MBX_INLINE_PREPARE\.(get|set|has|delete)\(xhr/, '请求键不得是 xhr');
 });

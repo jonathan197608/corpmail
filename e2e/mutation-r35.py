@@ -34,11 +34,9 @@ MUTATIONS = {
     # P1：把不可逆 setHtml 搬回可取消的 configRequest 阶段
     "inline_sethtml_in_config": (
         "ui-dist/app.js",
-        """        var prepared = mbxPrepareInlineImages();
-        mbxRememberInlinePreparation(detail.xhr, prepared);""",
-        """        var prepared = mbxPrepareInlineImages();
-        mbxEditor.setHtml(prepared.html);
-        mbxRememberInlinePreparation(detail.xhr, prepared);""",
+        """        mbxRememberInlinePreparation(detail, prepared);""",
+        """        mbxEditor.setHtml(prepared.html);
+        mbxRememberInlinePreparation(detail, prepared);""",
         node_test("compose-inline-images.test.mjs"),
     ),
     # P1：后端失败也替换编辑器，图片没落附件先丢

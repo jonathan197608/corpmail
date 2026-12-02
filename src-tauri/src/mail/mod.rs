@@ -2403,13 +2403,24 @@ fn os_safe_name(name: &str, windows: bool) -> String {
         .unwrap_or("")
         .trim_end_matches([' ', '.']);
     let base_upper = base.to_ascii_uppercase();
+    // R38 P2：Windows 把 ISO-8859-1 上标 ¹²³ 也当数字处理，COM¹/LPT²/COM³
+    // 同样是保留设备名（微软 naming-a-file 明确列出）。这些字符是 2 字节
+    // UTF-8，旧的 `len()==4 && is_ascii_digit()` 判据直接漏掉，导致另存失败。
+    let digit_tail = base_upper
+        .strip_prefix("COM")
+        .or_else(|| base_upper.strip_prefix("LPT"))
+        .filter(|tail| {
+            let mut chars = tail.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('1'..='9' | '\u{00b9}' | '\u{00b2}' | '\u{00b3}'), None)
+            )
+        })
+        .is_some();
     let reserved = matches!(
         base_upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-    ) || (base_upper.len() == 4
-        && (base_upper.starts_with("COM") || base_upper.starts_with("LPT"))
-        && base_upper.as_bytes()[3].is_ascii_digit()
-        && base_upper.as_bytes()[3] != b'0');
+    ) || digit_tail;
     if reserved {
         format!("{base}_{}", &trimmed[base.len()..])
     } else {

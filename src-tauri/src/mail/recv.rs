@@ -807,19 +807,27 @@ fn header_fields(part: &mailparse::ParsedMail) -> HeaderFields {
     // GB18030 重解码同样适用于 From 头（仅在疑似 mojibake 且解出 CJK 时采纳）。
     // R37：显示名里既有正确 CJK 又有跨词切分中文时，addrparse 会原样留下
     // encoded-word（或产出 U+FFFD）。旧门禁 `!any(is_cjk)` 两者都放弃。
-    // 只取解码结果中 `<` 之前的显示名，避免把地址带进来。
+    // R38 P3：旧实现用 `split('<').next()` 去掉地址，但显示名本身可含合法
+    // `<`（引号内的 `"张 <IT>"`），会被从第一个 `<` 截断。改为把重解码后的
+    // 整个头值重新交给 addrparse 提取显示名——它按 RFC5322 引号/尖括号语义
+    // 解析，既去掉地址又不误伤显示名内部的 `<`。addrparse 失败才退回按最后
+    // 一个 `<`（地址起点）剥离，仍不是第一个。
     let from_name = if looks_mojibake(&from_name) || from_name.contains("=?") {
         from_header
-            .map(|h| {
+            .and_then(|h| {
                 let decoded = decode_header_value(h);
-                decoded
-                    .split('<')
-                    .next()
-                    .unwrap_or(&decoded)
-                    .trim()
-                    .to_string()
+                mailparse::addrparse(&decoded)
+                    .ok()
+                    .and_then(|list| list.extract_single_info())
+                    .map(|i| i.display_name.unwrap_or_default())
+                    .filter(|v| !v.is_empty() && v != &from_name)
+                    .or_else(|| {
+                        decoded
+                            .rfind('<')
+                            .map(|idx| decoded[..idx].trim().to_string())
+                            .filter(|v| !v.is_empty() && v != &from_name)
+                    })
             })
-            .filter(|v| !v.is_empty() && v != &from_name)
             .unwrap_or(from_name)
     } else {
         from_name
@@ -1009,7 +1017,16 @@ fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
                     out.push_str(&decode_payload(&cs, &payload)?);
                     merged |= count >= 2;
                 }
-                out.push(' ');
+                // R38 P3：trim_start() 会吃掉 U+3000/NBSP 等 Unicode 空白，
+                // 旧实现无条件补 ASCII 空格，改变了用户原本有意义的空格码位。
+                // 只折叠 ASCII LWS（空格/制表/换行）为一个空格；非 ASCII
+                // 空白原样保留。
+                let leading = &after_word[..after_word.len() - trimmed.len()];
+                if leading.chars().all(|c| c.is_ascii_whitespace()) {
+                    out.push(' ');
+                } else {
+                    out.push_str(leading);
+                }
             }
             rest = trimmed;
         } else {

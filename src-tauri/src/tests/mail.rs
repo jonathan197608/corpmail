@@ -1683,6 +1683,17 @@ fn r37_os_safe_name_windows_reserved_variants() {
     assert_eq!(os_safe_name("COM0.log", true), "COM0.log");
 }
 
+/// R38 P2：Windows 把 ISO-8859-1 上标 ¹²³ 视为 COM/LPT 设备号，必须一并净化。
+#[test]
+fn r38_os_safe_name_windows_superscript_device_names() {
+    assert_eq!(os_safe_name("COM\u{00b9}.txt", true), "COM\u{00b9}_.txt");
+    assert_eq!(os_safe_name("LPT\u{00b2}.log", true), "LPT\u{00b2}_.log");
+    assert_eq!(os_safe_name("COM\u{00b3}.dat", true), "COM\u{00b3}_.dat");
+    // 非上标/非 1-9 的尾字符不得误伤
+    assert_eq!(os_safe_name("COM4.txt", true), "COM4_.txt");
+    assert_eq!(os_safe_name("COMX.txt", true), "COMX.txt");
+}
+
 /// A4 全部另存：目录不存在 / 无附件 的错误路径
 #[test]
 fn save_all_attachments_rejects_missing_dir_and_empty_mail() {

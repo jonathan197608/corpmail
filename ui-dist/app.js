@@ -1685,11 +1685,15 @@ function mbxUpgradeHtml() {
 var MBX_INLINE_IMG_LIMIT = 2 * 1024 * 1024;
 // R35 P1：剥离结果先只算参数，**不得**在 htmx:configRequest 里 setHtml——
 // 后续校验（mbxComposePrecheck）/定时发送 capture 都可能 preventDefault，
-// 请求不会发出，编辑器却被换成占位文本，图片永久丢失。改为按 form 暂存，
+// 请求不会发出，编辑器却被换成占位文本，图片永久丢失。改为先暂存，
 // 只有 htmx:afterRequest 确认请求真实结束后才落地编辑器。
-// R37 P1：准备结果必须绑定**请求实例**（xhr），不能只按 form 去重。
+// R37 P1：准备结果必须绑定**请求实例**，不能只按 form 去重。
 // autosave 与发送/存草稿交错时，A 的响应可能先于 B 到达；按 form 取会把 B
 // 的准备数据套到 A 的响应上，B 失败后新图已被错误占位、永久丢失。
+// R38 P1：htmx 2.0.6 的 `htmx:configRequest` detail **没有 xhr**（xhr 在
+// configRequest 之后才创建），R37 用 detail.xhr 作键导致 WeakMap 永远为空、
+// 整条落地/提示链死代码。改用 configRequest 的 detail 对象本身作键：htmx
+// 在 afterRequest 的 detail.requestConfig 中回传同一对象，天然按请求隔离。
 var MBX_INLINE_PREPARE = new WeakMap();
 
 function mbxInlineTagStart(lower, cursor) {
@@ -1774,13 +1778,14 @@ function mbxPrepareInlineImages() {
     return mbxExtractOversizedInlineImages(mbxEditor.getHtml());
 }
 
-function mbxRememberInlinePreparation(xhr, prepared) {
-    // 绑定 xhr 实例：同一 form 的两次请求互不覆盖，响应只认自己的准备数据
-    if (!xhr) return;
+function mbxRememberInlinePreparation(config, prepared) {
+    // R38：绑定 configRequest 的 detail 对象（afterRequest.detail.requestConfig
+    // 回传同一实例）。同一 form 的两次请求互不覆盖，响应只认自己的准备数据。
+    if (!config) return;
     if (prepared && prepared.converted.length > 0) {
-        MBX_INLINE_PREPARE.set(xhr, prepared);
+        MBX_INLINE_PREPARE.set(config, prepared);
     } else {
-        MBX_INLINE_PREPARE.delete(xhr);
+        MBX_INLINE_PREPARE.delete(config);
     }
 }
 
@@ -1836,16 +1841,19 @@ function mbxDropKnownInlineImages(html, converted) {
 function mbxApplyInlinePreparation(ev) {
     var detail = ev.detail || {};
     var xhr = detail.xhr;
-    // R37：只认本次 xhr 的准备数据；匹配不到就彻底不碰编辑器/提示。
-    if (!xhr || !MBX_INLINE_PREPARE.has(xhr)) return;
-    var entry = MBX_INLINE_PREPARE.get(xhr);
-    MBX_INLINE_PREPARE.delete(xhr);
-    // R37 P3：上次成功的提示不能残留到本次失败，否则用户误以为新图已落附件。
+    // R38 P3：先清旧提示，覆盖「本次没有大图、匹配不到准备数据」的请求——
+    // 否则上一次成功的提示会残留到后续失败请求。
     var oldNote = document.querySelector('.compose-note-inline');
     if (oldNote) {
         if (typeof oldNote.remove === 'function') oldNote.remove();
         else if (oldNote.parentNode) oldNote.parentNode.removeChild(oldNote);
     }
+    // R38：只认本次请求的准备数据；htmx 2.0.6 在 afterRequest.detail.requestConfig
+    // 回传 configRequest 的 detail 对象，与暂存时的键为同一实例。
+    var config = detail.requestConfig;
+    if (!config || !MBX_INLINE_PREPARE.has(config)) return;
+    var entry = MBX_INLINE_PREPARE.get(config);
+    MBX_INLINE_PREPARE.delete(config);
     // 取消/后端失败都没落附件，必须保留原图；只有真实成功响应才替换编辑器。
     if (!mbxInlineWriteSucceeded(xhr)) return;
     if (!entry.converted.length || !mbxEditor) return;
@@ -1868,7 +1876,9 @@ document.body.addEventListener('htmx:configRequest', function (ev) {
     var hidden = document.getElementById('body-html');
     if (mbxEditor && form && hidden && form.contains(hidden) && detail.parameters) {
         var prepared = mbxPrepareInlineImages();
-        mbxRememberInlinePreparation(detail.xhr, prepared);
+        // R38：detail 即 configRequest 的 detail 对象，htmx 在 afterRequest
+        // 中通过 detail.requestConfig 回传同一实例，作为请求级唯一键。
+        mbxRememberInlinePreparation(detail, prepared);
         if (prepared.converted.length > 0) {
             detail.parameters['inline_images'] = JSON.stringify(prepared.converted);
         } else {

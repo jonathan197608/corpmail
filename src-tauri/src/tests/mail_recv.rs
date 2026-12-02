@@ -189,6 +189,41 @@ fn r37_from_name_mixed_cjk_and_split_words_has_no_replacement_char() {
     assert_eq!(m.from_addr, "a@x.com", "重解码不得把地址带入显示名");
 }
 
+/// R38 P3：显示名内合法的 `<`（引号内 "张 <IT>"）不得被 split('<') 截断。
+#[test]
+fn r38_from_name_with_angle_bracket_is_not_truncated() {
+    // 显示名 "张 <IT> 中文"（跨词切分触发重解码），地址 a@x.com
+    let raw = b"From: \"\xE5\xBC\xA0 <IT> =?UTF-8?B?5Lg=?= =?UTF-8?B?reaWhw==?=\" <a@x.com>\r\n\
+                Subject: hi\r\n\r\nbody"
+        .to_vec();
+    let m = parse_incoming(1, 1, false, None, &raw).unwrap();
+    assert!(
+        m.from_name.contains("IT") && m.from_name.contains("中文"),
+        "显示名内的 <IT> 与跨词中文都须保留：{}",
+        m.from_name
+    );
+    assert_eq!(m.from_addr, "a@x.com", "地址不得混入显示名");
+}
+
+/// R38 P3：encoded-word 后接全角空格时不得被改写成 ASCII 空格。
+#[test]
+fn r38_encoded_word_unicode_space_preserved() {
+    // "中文" 跨词切分 → 合并路径；后接 U+3000 全角空格 + "（2024）"
+    let raw = b"Subject: =?UTF-8?B?5Lg=?= =?UTF-8?B?reaWhw==?=\xE3\x80\x80\xEF\xBC\x882024\xEF\xBC\x89\r\n\r\nbody"
+        .to_vec();
+    let m = parse_incoming(1, 1, false, None, &raw).unwrap();
+    assert!(
+        m.subject.contains('\u{3000}'),
+        "全角空格须原样保留：{:?}",
+        m.subject
+    );
+    assert!(
+        m.subject.contains("中文") && m.subject.contains("2024"),
+        "内容与年份不得丢失：{}",
+        m.subject
+    );
+}
+
 /// 存量主题 GBK 乱码修复：库内 latin1-mojibake（每字节一 U+00xx 字符）应还原，
 /// 且 subject_tokens 同步重算（FTS 检索一致）；西文 latin1 主题不误改
 #[test]
