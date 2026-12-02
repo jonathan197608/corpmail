@@ -3159,6 +3159,15 @@ fn r24_migrate_impl_fences_http_idle_twice_before_snapshot() {
         last_wait < fence && fence < snapshot,
         "顺序必须是等 HTTP → 二次确认冻结位 → 快照，实际 {body}"
     );
+    // R34：R33 新增的 75s 发送等待也必须位于二次确认之前。它插在确认与
+    // 快照之间会让等待期间的冻结变化失去复核，直接覆盖已提交的新库。
+    let send_wait = body
+        .find("wait_send_idle(MIGRATION_SEND_WAIT)")
+        .expect("须等待在途发送");
+    assert!(
+        send_wait < fence,
+        "发送等待必须在二次确认冻结位之前，实际 {body}"
+    );
 }
 
 #[test]

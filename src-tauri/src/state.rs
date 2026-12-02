@@ -861,19 +861,21 @@ impl AppState {
         if !self.wait_side_effect_idle(MIGRATION_HTTP_WAIT) {
             return Err(MIGRATION_HTTP_BUSY_MSG.into());
         }
+        // R33 P1：发送 worker 持旧库独立连接、SMTP 投递不可幂等，且不受
+        // side_effect_inflight/fetch 两道 fence 覆盖。等它把终态写进旧库后再
+        // 快照，新库才不会停在 sending/sent_at=NULL（重启被误判 failed 后
+        // 用户重发即二次投递）。超时宁可放弃本次迁移。
+        // R34：必须放在二次确认【之前】——等待最长 75s，若期间冻结被失败路径
+        // 解除或另一轮迁移提交，确认紧贴快照才能挡住覆盖新库。
+        if !self.wait_send_idle(MIGRATION_SEND_WAIT) {
+            return Err(MIGRATION_SEND_BUSY_MSG.into());
+        }
         if !self.migration_pending()
             || self
                 .migration_committed
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(MIGRATION_CANCELLED_MSG.into());
-        }
-        // R33 P1：发送 worker 持旧库独立连接、SMTP 投递不可幂等，且不受
-        // side_effect_inflight/fetch 两道 fence 覆盖。等它把终态写进旧库后再
-        // 快照，新库才不会停在 sending/sent_at=NULL（重启被误判 failed 后
-        // 用户重发即二次投递）。超时宁可放弃本次迁移。
-        if !self.wait_send_idle(MIGRATION_SEND_WAIT) {
-            return Err(MIGRATION_SEND_BUSY_MSG.into());
         }
         // 落盘失败由 FreezeGuard 自动解冻，调用方只需透传错误
         self.migrate_snapshot(&cur, &dest_path, Some(cb))?;

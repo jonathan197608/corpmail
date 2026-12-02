@@ -889,99 +889,124 @@ fn decode_header_value(h: &mailparse::MailHeader<'_>) -> String {
 
 /// R20 P2：合并 RFC2047 §6.2 相邻 encoded-word 的原始字节后一次解码。
 ///
-/// 仅当整个头值由 2+ 个「同 charset、同 B/Q 编码、之间只有空白」的
-/// encoded-word 构成时采纳；任何普通文本、charset 不一致、解码失败都返回 None，
-/// 交回原有 GB18030/Latin-1 兜底。只在原始 ASCII 字节上操作（base64/Q payload
-/// 本身是 ASCII），不对已解码的 String 做二次处理。
+/// R34：旧实现要求「整个头值全是相邻同参 encoded-word」，头值里夹普通文本
+/// （网关常把中文主题折成多词后附 `(2024)` 之类 ASCII 尾巴）就整体放弃合并，
+/// 跨词切分的 UTF-8 字节仍被 mailparse 逐词解成 U+FFFD。现在按 token 扫描：
+/// 连续同 charset/同 B|Q 的词合并一次解码，普通文本原样保留。
+/// 只有确实发生 2+ 词合并时才采纳，单 encoded-word / charset 不一致 /
+/// 解码失败一律返回 None 交回原有 GB18030/Latin-1 兜底。
+/// 只在原始 ASCII 字节上操作（base64/Q payload 本身是 ASCII），不对已解码的
+/// String 做二次处理。
 fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
     use base64::Engine;
     let text = std::str::from_utf8(raw).ok()?;
-    let mut charset: Option<String> = None;
-    let mut encoding: Option<String> = None;
-    let mut payload: Vec<u8> = Vec::new();
-    let mut words = 0usize;
-    let mut rest = text.trim();
-    while !rest.is_empty() {
-        if !rest.starts_with("=?") {
-            return None;
+
+    // 一个 encoded-word 的 payload → 原始字节
+    fn decode_part(part: &str, enc_upper: &str) -> Option<Vec<u8>> {
+        if enc_upper == "B" {
+            return base64::engine::general_purpose::STANDARD.decode(part).ok();
         }
-        let after = &rest[2..];
-        let q1 = after.find('?')?;
-        let cs = &after[..q1];
-        if cs.is_empty() {
-            return None;
-        }
-        let after2 = &after[q1 + 1..];
-        let enc_len = after2.find('?')?;
-        let enc = &after2[..enc_len];
-        if !enc.eq_ignore_ascii_case("B") && !enc.eq_ignore_ascii_case("Q") {
-            return None;
-        }
-        let payload_encoded = &after2[enc_len + 1..];
-        let end = payload_encoded.find("?=")?;
-        let part = &payload_encoded[..end];
-        let cs_lower = cs.to_ascii_lowercase();
-        let enc_upper = enc.to_ascii_uppercase();
-        match &charset {
-            None => charset = Some(cs_lower),
-            Some(existing) if existing == &cs_lower => {}
-            _ => return None,
-        }
-        match &encoding {
-            None => encoding = Some(enc_upper.clone()),
-            Some(existing) if existing == &enc_upper => {}
-            _ => return None,
-        }
-        let bytes = if enc_upper == "B" {
-            base64::engine::general_purpose::STANDARD.decode(part).ok()?
-        } else {
-            // Q 编码：=XX 是十六进制字节，_ 是空格，其余原样
-            let p = part.as_bytes();
-            let mut out = Vec::with_capacity(p.len());
-            let mut i = 0;
-            while i < p.len() {
-                if p[i] == b'_' {
-                    out.push(b' ');
-                    i += 1;
-                } else if p[i] == b'=' {
-                    if i + 2 >= p.len() {
-                        return None;
-                    }
-                    let hex = |b: u8| -> Option<u8> {
-                        match b {
-                            b'0'..=b'9' => Some(b - b'0'),
-                            b'A'..=b'F' => Some(b - b'A' + 10),
-                            b'a'..=b'f' => Some(b - b'a' + 10),
-                            _ => None,
-                        }
-                    };
-                    out.push((hex(p[i + 1])? << 4) | hex(p[i + 2])?);
-                    i += 3;
-                } else {
-                    out.push(p[i]);
-                    i += 1;
+        // Q 编码：=XX 是十六进制字节，_ 是空格，其余原样
+        let p = part.as_bytes();
+        let mut out = Vec::with_capacity(p.len());
+        let mut i = 0;
+        while i < p.len() {
+            if p[i] == b'_' {
+                out.push(b' ');
+                i += 1;
+            } else if p[i] == b'=' {
+                if i + 2 >= p.len() {
+                    return None;
                 }
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        _ => None,
+                    }
+                };
+                out.push((hex(p[i + 1])? << 4) | hex(p[i + 2])?);
+                i += 3;
+            } else {
+                out.push(p[i]);
+                i += 1;
             }
-            out
-        };
-        payload.extend_from_slice(&bytes);
-        words += 1;
-        rest = payload_encoded[end + 2..].trim();
+        }
+        Some(out)
     }
-    if words < 2 {
+
+    fn decode_payload(cs: &str, payload: &[u8]) -> Option<String> {
+        let enc = encoding_rs::Encoding::for_label(cs.as_bytes())?;
+        let (cow, _, had_errors) = enc.decode(payload);
+        if had_errors {
+            return None;
+        }
+        let decoded = cow.trim().to_string();
+        (!decoded.is_empty()).then_some(decoded)
+    }
+
+    // 连续同参词的累积状态：(charset, encoding, 原始字节, 词数)
+    let mut group: Option<(String, String, Vec<u8>, usize)> = None;
+    let mut merged = false;
+    let mut out = String::new();
+    let mut rest = text.trim();
+
+    while !rest.is_empty() {
+        if rest.starts_with("=?") {
+            let after = &rest[2..];
+            let q1 = after.find('?')?;
+            let cs = &after[..q1];
+            if cs.is_empty() {
+                return None;
+            }
+            let after2 = &after[q1 + 1..];
+            let enc_len = after2.find('?')?;
+            let enc = &after2[..enc_len];
+            if !enc.eq_ignore_ascii_case("B") && !enc.eq_ignore_ascii_case("Q") {
+                return None;
+            }
+            let payload_encoded = &after2[enc_len + 1..];
+            let end = payload_encoded.find("?=")?;
+            let part = &payload_encoded[..end];
+            let cs_lower = cs.to_ascii_lowercase();
+            let enc_upper = enc.to_ascii_uppercase();
+            let bytes = decode_part(part, &enc_upper)?;
+            match group.take() {
+                Some((gcs, genc, mut gpayload, count))
+                    if gcs == cs_lower && genc == enc_upper =>
+                {
+                    gpayload.extend_from_slice(&bytes);
+                    group = Some((gcs, genc, gpayload, count + 1));
+                }
+                Some((gcs, _, gpayload, count)) => {
+                    out.push_str(&decode_payload(&gcs, &gpayload)?);
+                    merged |= count >= 2;
+                    group = Some((cs_lower, enc_upper, bytes, 1));
+                }
+                None => group = Some((cs_lower, enc_upper, bytes, 1)),
+            }
+            rest = payload_encoded[end + 2..].trim_start();
+        } else {
+            // 普通文本：先结算当前词组，再原样保留这段文本
+            if let Some((cs, _, payload, count)) = group.take() {
+                out.push_str(&decode_payload(&cs, &payload)?);
+                merged |= count >= 2;
+            }
+            let next = rest.find("=?").unwrap_or(rest.len());
+            out.push_str(&rest[..next]);
+            rest = rest[next..].trim_start();
+        }
+    }
+    if let Some((cs, _, payload, count)) = group.take() {
+        out.push_str(&decode_payload(&cs, &payload)?);
+        merged |= count >= 2;
+    }
+    if !merged {
         return None;
     }
-    let cs = charset?;
-    let enc = encoding_rs::Encoding::for_label(cs.as_bytes())?;
-    let (cow, _, had_errors) = enc.decode(&payload);
-    if had_errors {
-        return None;
-    }
-    let decoded = cow.trim().to_string();
-    if decoded.is_empty() {
-        return None;
-    }
-    Some(decoded)
+    let decoded = out.trim().to_string();
+    (!decoded.is_empty()).then_some(decoded)
 }
 
 /// 超大邮件的占位形态：只有信头派生字段 + 一段说明正文，附件与正文均不下载。
@@ -1149,9 +1174,20 @@ fn replace_cid_src(html: &str, cid: &str, data_url: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len() + data_url.len());
     let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find("<img") {
+    loop {
+        // R34：`<image>` 是 `<img>` 的 legacy alias（HTML5 解析为同一元素），
+        // 且它不是 `<img` + `e`——第 4 个字符是 a，必须单独搜索并取较早者。
+        let rel = match (lower[cursor..].find("<img"), lower[cursor..].find("<image")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(rel) = rel else { break; };
         let tag_start = cursor + rel;
-        let after = tag_start + 4;
+        let after = if lower[tag_start..].starts_with("<image") {
+            tag_start + 6
+        } else {
+            tag_start + 4
+        };
         // 排除 `<images` 之类的普通文本/非 img 标签
         if after < lower.len()
             && !matches!(
@@ -1162,10 +1198,23 @@ fn replace_cid_src(html: &str, cid: &str, data_url: &str) -> String {
             cursor = after;
             continue;
         }
-        let tag_end = lower[after..]
-            .find('>')
-            .map(|p| after + p + 1)
-            .unwrap_or(lower.len());
+        // R34：标签结束必须跳过引号内的 `>`。旧实现直接取首个 `>`，
+        // `<img alt="a>b" src="cid:x">` 被截成 `<img alt="a>`，src 根本
+        // 没进扫描范围，cid 残留 → WebView 破图。
+        let mut quote: Option<char> = None;
+        let mut tag_end = lower.len();
+        for (i, ch) in lower[after..].char_indices() {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => {}
+                None if ch == '"' || ch == '\'' => quote = Some(ch),
+                None if ch == '>' => {
+                    tag_end = after + i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
         out.push_str(&html[cursor..tag_start]);
         out.push_str(&replace_src_in_tag(
             &html[tag_start..tag_end],

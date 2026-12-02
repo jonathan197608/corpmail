@@ -142,6 +142,22 @@ fn decode_subject_joins_adjacent_encoded_words_split_multibyte() {
         header_fields(&mailparse::parse_mail(&raw5).unwrap()).subject,
         "中文"
     );
+    // R34 P2：真实网关常把中文折成多词后附 ASCII 尾巴。旧实现的「整个头值
+    // 全是相邻词」前提不成立就整体放弃合并，跨词字节仍解成 U+FFFD。
+    let raw6 = b"Subject: =?UTF-8?B?5Lg=?= =?UTF-8?B?reaWhw==?= (2024)\r\n\r\n".to_vec();
+    let out6 = header_fields(&mailparse::parse_mail(&raw6).unwrap()).subject;
+    assert_eq!(out6, "中文(2024)", "混合普通文本仍须合并跨词字节：{out6}");
+    assert!(!out6.contains('\u{fffd}'), "不得出现替换符：{out6}");
+    let raw7 = b"Subject: Re: =?UTF-8?Q?=E4=B8?= =?UTF-8?Q?=AD=E6=96=87?=\r\n\r\n".to_vec();
+    let out7 = header_fields(&mailparse::parse_mail(&raw7).unwrap()).subject;
+    assert_eq!(out7, "Re: 中文", "前置普通文本须保留且跨词合并：{out7}");
+    // 中间夹普通文本、每词自身已完整：不应误触发合并，文本与解码都保留
+    let raw8 = b"Subject: =?UTF-8?B?5Lit?= hi =?UTF-8?B?5paH?=\r\n\r\n".to_vec();
+    let out8 = header_fields(&mailparse::parse_mail(&raw8).unwrap()).subject;
+    assert!(
+        out8.contains('中') && out8.contains('文') && out8.contains("hi"),
+        "夹文本的常规多词头须正常解码并保留文本：{out8}"
+    );
 }
 
 /// 存量主题 GBK 乱码修复：库内 latin1-mojibake（每字节一 U+00xx 字符）应还原，
@@ -1471,6 +1487,11 @@ fn r33_cid_inline_accepts_uppercase_and_unquoted_src() {
         r#"<img src=cid:logo@x>"#,
         r#"<img src='cid:logo@x' alt="x">"#,
         r#"<img alt="x" SRC = cid:logo@x />"#,
+        // R34：引号内含 `>` 曾让标签定位提前截断，src 漏替换
+        r#"<img alt="a>b" src="cid:logo@x">"#,
+        r#"<IMG alt='a>b' SRC=cid:logo@x>"#,
+        // R34：`<image>` 是 `<img>` 的 legacy alias
+        r#"<image src="cid:logo@x">"#,
     ] {
         let out = inline_cid_images(html, &mail);
         assert!(
