@@ -3459,6 +3459,8 @@ pub fn guard_save_dest(state: &AppState, raw: &str) -> Result<(), String> {
 
 /// R37：同目录 O_EXCL 创建 + write_all。写失败时删除本次新建的残缺文件，
 /// 避免半截文件长期占用去重名（与附件入库的 written 清单同口径）。
+/// R39 P1：`write_all` 只把数据交给页缓存，掉电后可能留下长度完整但内容为空
+/// 的成品。与 conf.rs / secrets.rs 的原子写同口径，rename 前必须 `sync_all`。
 fn write_new_at(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
@@ -3466,6 +3468,10 @@ fn write_new_at(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .open(path)?;
     if let Err(err) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    if let Err(err) = file.sync_all() {
         let _ = std::fs::remove_file(path);
         return Err(err);
     }
@@ -3490,6 +3496,16 @@ pub(crate) fn write_replace_at(path: &Path, bytes: &[u8]) -> std::io::Result<()>
         let tmp = parent.join(format!(".corpmail-{}-{}-{}.tmp", std::process::id(), nanos, seq));
         match write_new_at(&tmp, bytes) {
             Ok(()) => {
+                // R39 P1：rename 用新 inode 替换目录项，目标原有权限会被
+                // 临时文件的默认权限（0666 & ~umask）取代——R36 的 O_TRUNC
+                // 会保留 chmod 600。覆盖已有普通文件时继承其权限，避免
+                // 用户刻意收紧的隐私文件被静默放宽。软链/目录不继承：
+                // rename 仍只替换链目录项，不跟随写穿（R37 语义不变）。
+                if let Ok(md) = std::fs::symlink_metadata(path)
+                    && md.is_file()
+                {
+                    let _ = std::fs::set_permissions(&tmp, md.permissions());
+                }
                 if let Err(err) = std::fs::rename(&tmp, path) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(err);

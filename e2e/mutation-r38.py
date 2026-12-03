@@ -37,10 +37,8 @@ MUTATIONS = {
     # P1：afterRequest 取回键退回 xhr（不再认 requestConfig）
     "inline_apply_key_xhr": (
         "ui-dist/app.js",
-        """    var config = detail.requestConfig;
-    if (!config || !MBX_INLINE_PREPARE.has(config)) return;""",
-        """    var config = detail.xhr;
-    if (!config || !MBX_INLINE_PREPARE.has(config)) return;""",
+        """    var config = detail.requestConfig;""",
+        """    var config = detail.xhr;""",
         node_test("compose-inline-images.test.mjs"),
     ),
     # P3：旧提示清除挪回匹配之后，无图请求残留旧提示
@@ -85,12 +83,14 @@ MUTATIONS = {
     # P3：Unicode 空白退回无条件 ASCII 空格
     "unicode_space_forced_ascii": (
         "src-tauri/src/mail/recv.rs",
-        """                if leading.chars().all(|c| c.is_ascii_whitespace()) {
-                    out.push(' ');
-                } else {
-                    out.push_str(leading);
-                }""",
-        """                out.push(' ');""",
+        """                    if ascii_only {
+                        // encoded-word 与普通文本之间：折叠 ASCII LWS 为单空格
+                        out.push(' ');
+                    } else {
+                        // 普通文本之间或相邻词之间的 Unicode 空白：原样保留
+                        out.push_str(leading);
+                    }""",
+        """                    out.push(' ');""",
         rust_test("r38_encoded_word_unicode_space_preserved"),
     ),
 }

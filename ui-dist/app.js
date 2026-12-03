@@ -1838,9 +1838,44 @@ function mbxDropKnownInlineImages(html, converted) {
     return out;
 }
 
+// R39 P2：把「消费准备数据并落地编辑器」抽成独立函数，供 handler 与
+// afterRequest 共用。htmx 2.0.6 的 handler（M(r,H)）先于 afterRequest
+// （ae(r,"htmx:afterRequest",H)）；autosave 在途新编辑触发的补发递归发生在
+// handler 内，若此时编辑器原图尚未落地，下一次 configRequest 会再把同一张
+// 大图塞进 inline_images → 同一图落两份附件。故成功分支在 handler 里就
+// 落地，afterRequest 只处理未落地的失败/无图分支。
+function mbxLandInlinePreparation(config, xhr, showNote) {
+    if (!config || !MBX_INLINE_PREPARE.has(config)) return false;
+    var entry = MBX_INLINE_PREPARE.get(config);
+    MBX_INLINE_PREPARE.delete(config);
+    // 取消/后端失败都没落附件，必须保留原图；只有真实成功响应才替换编辑器。
+    if (!mbxInlineWriteSucceeded(xhr)) return false;
+    if (!entry.converted.length || !mbxEditor) return false;
+    var current = mbxEditor.getHtml();
+    // 只把本次已落为附件的原图换成占位；在途新文字/新图原样保留。
+    var next = mbxDropKnownInlineImages(current, entry.converted);
+    // 本次转换的图片已不在编辑器（被用户删除/被其他请求替换）就不要再报成功
+    if (next === current) return false;
+    mbxEditor.setHtml(next);
+    if (showNote && MBX_IC) {
+        var note = document.querySelector('.compose-note-inline') || document.createElement('div');
+        note.className = 'compose-note ok compose-note-inline';
+        note.innerHTML = MBX_IC.check + ' ' + entry.converted.length + ' 张超过 2MB 的内嵌图片已转为附件';
+        var card = document.querySelector('.compose-card');
+        if (card) card.insertBefore(note, card.firstChild);
+    }
+    return true;
+}
+
 function mbxApplyInlinePreparation(ev) {
     var detail = ev.detail || {};
     var xhr = detail.xhr;
+    // R38：只认本次请求的准备数据；htmx 2.0.6 在 afterRequest.detail.requestConfig
+    // 回传 configRequest 的 detail 对象，与暂存时的键为同一实例。
+    var config = detail.requestConfig;
+    // R39 P2：成功分支已在 handler 落地并建提示，这里只做 no-op——不能清提示，
+    // 否则刚建的「已转附件」提示被同一次请求的后半段抹掉。
+    if (config && config.__mbxInlineLanded) return;
     // R38 P3：先清旧提示，覆盖「本次没有大图、匹配不到准备数据」的请求——
     // 否则上一次成功的提示会残留到后续失败请求。
     var oldNote = document.querySelector('.compose-note-inline');
@@ -1848,26 +1883,9 @@ function mbxApplyInlinePreparation(ev) {
         if (typeof oldNote.remove === 'function') oldNote.remove();
         else if (oldNote.parentNode) oldNote.parentNode.removeChild(oldNote);
     }
-    // R38：只认本次请求的准备数据；htmx 2.0.6 在 afterRequest.detail.requestConfig
-    // 回传 configRequest 的 detail 对象，与暂存时的键为同一实例。
-    var config = detail.requestConfig;
-    if (!config || !MBX_INLINE_PREPARE.has(config)) return;
-    var entry = MBX_INLINE_PREPARE.get(config);
-    MBX_INLINE_PREPARE.delete(config);
-    // 取消/后端失败都没落附件，必须保留原图；只有真实成功响应才替换编辑器。
-    if (!mbxInlineWriteSucceeded(xhr)) return;
-    if (!entry.converted.length || !mbxEditor) return;
-    var current = mbxEditor.getHtml();
-    // 只把本次已落为附件的原图换成占位；在途新文字/新图原样保留。
-    var next = mbxDropKnownInlineImages(current, entry.converted);
-    // 本次转换的图片已不在编辑器（被用户删除/被其他请求替换）就不要再报成功
-    if (next === current) return;
-    mbxEditor.setHtml(next);
-    var note = document.querySelector('.compose-note-inline') || document.createElement('div');
-    note.className = 'compose-note ok compose-note-inline';
-    note.innerHTML = MBX_IC.check + ' ' + entry.converted.length + ' 张超过 2MB 的内嵌图片已转为附件';
-    var card = document.querySelector('.compose-card');
-    if (card) card.insertBefore(note, card.firstChild);
+    if (mbxLandInlinePreparation(config, xhr, true) && config) {
+        config.__mbxInlineLanded = true;
+    }
 }
 
 document.body.addEventListener('htmx:configRequest', function (ev) {
@@ -2014,6 +2032,18 @@ function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
                     }
                     var skipped = 0;
                     if (ok && res && res.ok && res.draft_id > 0) {
+                        // R39 P2：handler 先于 htmx:afterRequest，autosave 在途新编辑
+                        // 触发的补发递归就在本 handler 内发起。若等 afterRequest 才
+                        // 落地编辑器原图，补发请求的 configRequest 会再次把同一张
+                        // 大图塞进 inline_images → 同一图落两份附件。故成功响应在
+                        // 这里按 info.requestConfig（= afterRequest.detail 对象）提前
+                        // 落地并建提示，afterRequest 见到 __mbxInlineLanded 直接 no-op。
+                        if (typeof mbxLandInlinePreparation === 'function') {
+                            var iconfig = info && info.requestConfig;
+                            if (mbxLandInlinePreparation(iconfig, xhr, true) && iconfig) {
+                                iconfig.__mbxInlineLanded = true;
+                            }
+                        }
                         // 第十二轮回归修复：不在 handler 里直接写 hint——trigger() 的
                         // .then 会无条件写「已自动保存」覆盖掉提示。统一把 skipped
                         // 交给 resolve 值，由消费端一处渲染（迁移 flush 路径同样受益）。

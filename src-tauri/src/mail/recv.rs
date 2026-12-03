@@ -1009,23 +1009,31 @@ fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
             // 之间的空格是有意义的（如 `中文 (2024)`），结算当前词后补回一个空格。
             let after_word = &payload_encoded[end + 2..];
             let trimmed = after_word.trim_start();
-            if !after_word.is_empty()
-                && trimmed.len() != after_word.len()
-                && !trimmed.starts_with("=?")
-            {
-                if let Some((cs, _, payload, count)) = group.take() {
-                    out.push_str(&decode_payload(&cs, &payload)?);
-                    merged |= count >= 2;
-                }
-                // R38 P3：trim_start() 会吃掉 U+3000/NBSP 等 Unicode 空白，
-                // 旧实现无条件补 ASCII 空格，改变了用户原本有意义的空格码位。
-                // 只折叠 ASCII LWS（空格/制表/换行）为一个空格；非 ASCII
-                // 空白原样保留。
+            if !after_word.is_empty() && trimmed.len() != after_word.len() {
+                // R39 P3：相邻 encoded-word 之间，RFC2047 只允许忽略 LWS（ASCII
+                // 空格/制表/折行）；U+3000/NBSP 不是 LWS，是用户有意义的内容。
+                // 旧实现的 `!trimmed.starts_with("=?")` 把相邻词分支整个跳过，
+                // 连带丢掉 Unicode 空白。改为：ASCII LWS 仍按 R37 忽略/折叠，
+                // 含非 ASCII 空白时原样保留。
                 let leading = &after_word[..after_word.len() - trimmed.len()];
-                if leading.chars().all(|c| c.is_ascii_whitespace()) {
-                    out.push(' ');
-                } else {
-                    out.push_str(leading);
+                let ascii_only = leading.chars().all(|c| c.is_ascii_whitespace());
+                let adjacent_word = trimmed.starts_with("=?");
+                if !adjacent_word || !ascii_only {
+                    if let Some((cs, _, payload, count)) = group.take() {
+                        out.push_str(&decode_payload(&cs, &payload)?);
+                        // R39 P3：相邻词之间被 Unicode 空白隔开时，两个词各自
+                        // 解码（空白插在中间，不能合并字节），但仍属本函数的
+                        // 多词路径，必须标记 merged 才会采纳结果——否则回退
+                        // 到 mailparse（它不认 U+3000 为 LWS，只会解第一个词）。
+                        merged |= count >= 2 || adjacent_word;
+                    }
+                    if ascii_only {
+                        // encoded-word 与普通文本之间：折叠 ASCII LWS 为单空格
+                        out.push(' ');
+                    } else {
+                        // 普通文本之间或相邻词之间的 Unicode 空白：原样保留
+                        out.push_str(leading);
+                    }
                 }
             }
             rest = trimmed;
@@ -1280,7 +1288,14 @@ fn replace_src_in_tag(tag: &str, lower: &str, cid: &str, data_url: &str) -> Stri
     let mut i = 0usize;
     while i + 3 <= b.len() {
         let boundary = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\r' | b'\n');
-        if boundary && &lower[i..i + 3] == "src" {
+        // R39 P1：HTML 属性值可含 emoji/中文等 UTF-8 多字节字符。原实现用
+        // `&lower[i..i+3]`（str 切片）做 3 字节 ASCII 比较，当 i 落在 4 字节
+        // 字符首字节时 i+3 不是 char boundary → panic，收件解析线程被打断，
+        // UID 游标不动，下一轮重拉同一封再 panic = 远程永久阻断收信。
+        // 全程改用 as_bytes() 切片：属性定界符（空格/=/引号/>/src）都是 ASCII，
+        // 字节比较与 UTF-8 边界无关；只有最终向 out 拷 tag 片段时才切 str，
+        // 那里的 val_start/val_end 来自 ASCII 引号/空白位置，必是 char boundary。
+        if boundary && &b[i..i + 3] == b"src" {
             let mut j = i + 3;
             while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
                 j += 1;
@@ -1291,9 +1306,9 @@ fn replace_src_in_tag(tag: &str, lower: &str, cid: &str, data_url: &str) -> Stri
                     j += 1;
                 }
                 let (val_start, val_end) = if j < b.len() && matches!(b[j], b'"' | b'\'') {
-                    let quote = b[j] as char;
+                    let quote = b[j];
                     let start = j + 1;
-                    match lower[start..].find(quote) {
+                    match b[start..].iter().position(|&c| c == quote) {
                         Some(p) => (start, start + p),
                         None => {
                             i += 1;
@@ -1310,8 +1325,11 @@ fn replace_src_in_tag(tag: &str, lower: &str, cid: &str, data_url: &str) -> Stri
                     }
                     (start, end)
                 };
-                if val_end > val_start
-                    && lower[val_start..val_end].trim().eq_ignore_ascii_case(&needle)
+                // val_start/val_end 都来自 ASCII 引号/空白/定界符位置，必是
+                // char boundary；用 get() 再兜一层，畸形字节序列也不会 panic。
+                if lower
+                    .get(val_start..val_end)
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case(&needle))
                 {
                     out.push_str(&tag[copied..val_start]);
                     out.push_str(data_url);
@@ -1623,7 +1641,7 @@ fn decode_ext_param_continuation(raw_header: &[u8], key: &str) -> Option<String>
     let text = String::from_utf8_lossy(raw_header);
     let prefix = format!("{key}*");
     let needle = prefix.to_ascii_lowercase();
-    let mut segs: Vec<(usize, String)> = Vec::new();
+    let mut segs: Vec<(usize, String, bool)> = Vec::new();
     // 按分号切参数段；头部值不含分号（百分号串里分号编码为 %3B）
     for part in text.split(';') {
         let part = part.trim();
@@ -1634,7 +1652,10 @@ fn decode_ext_param_continuation(raw_header: &[u8], key: &str) -> Option<String>
         let Some(rest) = name_lc.strip_prefix(&needle) else {
             continue;
         };
-        // rest = "<digits>" 或 "<digits>*"；纯数字段号，排除单一 filename*=
+        // rest = "<digits>" 或 "<digits>*"；纯数字段号，排除单一 filename*=。
+        // R39 P2：必须记住是否带 `*`（extended），普通 continuation 的值里
+        // 字面单引号（如 Bob's report）合法，不能被误当成 charset'lang' 前缀。
+        let extended = rest.ends_with('*');
         let digits = rest.strip_suffix('*').unwrap_or(rest);
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             continue;
@@ -1643,31 +1664,34 @@ fn decode_ext_param_continuation(raw_header: &[u8], key: &str) -> Option<String>
             continue;
         };
         let value = value.trim().trim_matches('"').to_string();
-        segs.push((idx, value));
+        segs.push((idx, value, extended));
     }
     if segs.is_empty() {
         return None;
     }
     // 段号须连续从 0 起；重复段号取后者
-    segs.sort_by_key(|(i, _)| *i);
-    let mut dedup: Vec<(usize, String)> = Vec::new();
-    for (i, v) in segs {
+    segs.sort_by_key(|(i, _, _)| *i);
+    let mut dedup: Vec<(usize, String, bool)> = Vec::new();
+    for (i, v, ext) in segs {
         if let Some(last) = dedup.last_mut()
             && last.0 == i
         {
             last.1 = v;
+            last.2 = ext;
             continue;
         }
-        dedup.push((i, v));
+        dedup.push((i, v, ext));
     }
-    if dedup.first()?.0 != 0 || dedup.iter().enumerate().any(|(n, (i, _))| n != *i) {
+    if dedup.first()?.0 != 0 || dedup.iter().enumerate().any(|(n, (i, _, _))| n != *i) {
         return None;
     }
     // 首段可能带 charset'lang' 前缀；后续段只有值。拼成一条百分号串。
+    // R39 P2：charset'lang' 前缀是 extended（段号带 `*`）形态的语法；普通
+    // continuation（`filename*0=`）的值按字面处理，含单引号也原样保留。
     let mut charset = "UTF-8".to_string();
     let mut encoded = String::new();
-    for (pos, (_, val)) in dedup.iter().enumerate() {
-        if pos == 0 && val.contains('\'') {
+    for (pos, (_, val, extended)) in dedup.iter().enumerate() {
+        if pos == 0 && *extended && val.contains('\'') {
             let mut q = val.splitn(3, '\'');
             let cs = q.next().unwrap_or("").trim();
             let _lang = q.next();

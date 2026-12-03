@@ -74,8 +74,8 @@ MUTATIONS = {
     # P2：src 属性匹配退回大小写敏感 → SRC="cid:x" 漏替换
     "cid_src_case_sensitive": (
         "src-tauri/src/mail/recv.rs",
-        """        if boundary && &lower[i..i + 3] == "src" {""",
-        """        if boundary && &tag[i..i + 3] == "src" {""",
+        """        if boundary && &b[i..i + 3] == b"src" {""",
+        """        if boundary && &tag.as_bytes()[i..i + 3] == b"src" {""",
         rust_test("r33_cid_inline_accepts_uppercase_and_unquoted_src"),
     ),
     # P2：迁移启动失败又延迟冻结 → 重试误报「进行中」

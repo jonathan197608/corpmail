@@ -1570,6 +1570,7 @@ fn r37_write_new_at_uses_create_new() {
         body.contains(".create_new(true)") && body.contains("remove_file(path)"),
         "O_EXCL 创建 + 写失败清理残缺文件：{body}"
     );
+    assert!(body.contains("sync_all()"), "R39：落盘必须 fsync，避免掉电半截成品：{body}");
     assert!(!body.contains("truncate(true)"), "不得退回 O_TRUNC：{body}");
 }
 
@@ -2623,4 +2624,24 @@ fn r24_quick_check_runs_once_per_path_per_process() {
         body.contains("QUICK_CHECKED"),
         "每进程检查集合必须存在，避免每轮收件全库扫描"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn r39_write_replace_at_preserves_target_permissions() {
+    // R39 P1：rename 用临时文件 inode 替换目标，R36 的 O_TRUNC 会保留 chmod
+    // 600，R37 改 rename 后丢失变 644（共享机器上隐私面扩大）。覆盖已有
+    // 普通文件前必须继承其权限；软链场景仍按 R37 只替换链目录项。
+    use std::os::unix::fs::PermissionsExt;
+    let (_state, dir) = temp_state("r39-perm");
+    let dest = dir.join("dest.txt");
+    std::fs::write(&dest, b"OLD").unwrap();
+    let mut perms = std::fs::metadata(&dest).unwrap().permissions();
+    perms.set_mode(0o600);
+    std::fs::set_permissions(&dest, perms).unwrap();
+    write_replace_at(&dest, b"NEW").unwrap();
+    let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "覆盖写必须保留目标权限：{mode:o}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"NEW");
+    cleanup(&dir);
 }

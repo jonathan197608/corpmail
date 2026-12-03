@@ -110,12 +110,8 @@ MUTATIONS = {
     # P3：吞掉 encoded-word 与普通文本之间的有意义空格
     "rfc2047_space_dropped": (
         "src-tauri/src/mail/recv.rs",
-        """                if leading.chars().all(|c| c.is_ascii_whitespace()) {
-                    out.push(' ');
-                } else {
-                    out.push_str(leading);
-                }""",
-        """                // R38 mutation: drop significant space""",
+        """                if !adjacent_word || !ascii_only {""",
+        """                if false {""",
         rust_test("decode_subject_joins_adjacent_encoded_words_split_multibyte"),
     ),
 }

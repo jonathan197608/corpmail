@@ -176,10 +176,18 @@ test('R38 收件状态条空闲阶段节点必须先等挂载再断言，避免 
     const assertAt = block.indexOf('expect(idle.hasErr || idle.hasNew || idle.hasDim)');
     assert.ok(assertAt >= 0, '阶段形态正向断言必须存在');
     const before = block.slice(0, assertAt);
-    assert.match(
-        before,
-        /waitUntil\(\s*async \(\) => browser\.execute/,
-        '断言前必须 waitUntil 等 fs-* 节点挂载，不能读首帧旧 DOM',
-    );
-    assert.match(before, /fs-err.*fs-new.*fs-dim/s, '等待条件必须覆盖三种空闲阶段形态');
+    // R39 P3：先剥注释行——注释里伪造 waitUntil/fs-* 不得满足护栏。
+    const code = before.split('\n').filter((l) => !l.trimStart().startsWith('//')).join('\n');
+    // 用例里有两个 waitUntil：先等 running=false，再等 fs-* 节点挂载。
+    // 必须检查**最后那个**（紧邻 idle 断言），否则第一个的 running=false
+    // 会让「覆盖三种形态」误判。从 after 反向找 waitUntil。
+    const waits = [...code.matchAll(/waitUntil\(\s*async \(\) => browser\.execute/g)];
+    assert.ok(waits.length > 0, '断言前必须 waitUntil 等 fs-* 节点挂载，不能读首帧旧 DOM');
+    const waitAt = waits[waits.length - 1].index;
+    // 只看 waitUntil 的 callback 体（到 timeoutMsg 之前）；timeoutMsg 字符串
+    // 本身就含 fs-err/fs-new/fs-dim，不能拿来满足「等待条件覆盖三种形态」。
+    const tmAt = code.indexOf('timeoutMsg', waitAt);
+    const callback = code.slice(waitAt, tmAt >= 0 ? tmAt : code.length);
+    assert.match(callback, /fs-err.*fs-new.*fs-dim/s, 'waitUntil 等待条件必须覆盖三种空闲阶段形态，不能只靠 timeoutMsg 文案');
+    assert.doesNotMatch(callback, /dataset\.running\s*===\s*['"]false['"]/, '不得用 running=false 的 no-op 等待替代 fs-* 节点挂载');
 });

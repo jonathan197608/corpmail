@@ -42,8 +42,8 @@ MUTATIONS = {
     # P1：后端失败也替换编辑器，图片没落附件先丢
     "inline_success_guard_removed": (
         "ui-dist/app.js",
-        """    if (!mbxInlineWriteSucceeded(xhr)) return;""",
-        """    if (false && !mbxInlineWriteSucceeded(xhr)) return;""",
+        """    if (!mbxInlineWriteSucceeded(xhr)) return false;""",
+        """    if (false && !mbxInlineWriteSucceeded(xhr)) return false;""",
         node_test("compose-inline-images.test.mjs"),
     ),
     # P2：侧栏占位状态条不再继承收件中，用户一刷新就误放开按钮

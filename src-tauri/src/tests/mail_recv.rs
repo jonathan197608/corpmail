@@ -1598,3 +1598,75 @@ fn r24_cid_inline_keeps_raw_bytes_when_transfer_encoding_broken() {
         "损坏传输编码也必须生成 data URL：{out}"
     );
 }
+
+#[test]
+fn r39_cid_src_with_multibyte_attr_no_panic() {
+    // R39 P1：img 属性值含 emoji/中文时，`replace_src_in_tag` 旧实现用
+    // `&lower[i..i+3]`（str 字节切片）比较 "src"，i 落在 4 字节字符首字节
+    // 时 i+3 不是 char boundary → panic，收件解析线程中断 → 同一封邮件每轮
+    // 重拉都 panic = 远程永久阻断收信。改用 as_bytes() 比较后必须全程无 panic，
+    // 且 cid 正确内联。
+    let raw = concat!(
+        "From: a@x.cn\r\nTo: b@y.cn\r\nSubject: cid-unicode\r\n",
+        "Content-Type: multipart/related; boundary=\"B\"\r\n\r\n",
+        "--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "<img alt=\"a \u{1f600}x\" src=\"cid:logo@x\">\r\n",
+        "--B\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "iVBORw0KGgo=\r\n",
+        "--B--\r\n"
+    );
+    let outcome = std::panic::catch_unwind(|| {
+        parse_incoming(1, 1, false, Some(1), raw.as_bytes())
+    });
+    let mail = outcome.expect("含 emoji 属性的 cid 图不得 panic");
+    let mail = mail.expect("邮件解析必须成功");
+    let html = mail.body_html.unwrap_or_default();
+    assert!(html.contains("data:image/png;base64,"), "cid 仍须内联：{html}");
+    assert!(!html.contains("cid:logo@x"), "cid 引用须被替换：{html}");
+    assert!(html.contains("\u{1f600}"), "非 ASCII 属性值须原样保留：{html}");
+
+    // 无引号属性值含 2 字节字符 + 多字节字符的可边界组合
+    let plain = r#"<img title=é中 src=cid:logo@x>"#;
+    let parsed = mailparse::parse_mail(raw.as_bytes()).unwrap();
+    let out = std::panic::catch_unwind(|| inline_cid_images(plain, &parsed))
+        .expect("多字节属性值不得 panic");
+    assert!(out.contains("data:image/png;base64,"), "无引号属性也须内联：{out}");
+}
+
+/// R39 P2：普通（非 extended）continuation 的值里字面单引号合法。
+/// `filename*0=Bob's report` 曾被误判成 charset'lang'value 前缀，首段内容
+/// 整个丢弃，只剩 `.pdf`。只有带 `*` 的 extended 段才允许 charset 前缀。
+#[test]
+fn r39_rfc2231_plain_continuation_literal_apostrophe() {
+    let raw = b"From: a@x.cn\r\nSubject: s\r\nContent-Type: application/octet-stream\r\n\
+                Content-Disposition: attachment; filename=\"x.pdf\"; \
+                filename*0=Bob's report; \
+                filename*1=.pdf\r\n\r\nDATA";
+    let mail = parse_incoming(1, 3, false, Some(1), raw).unwrap();
+    assert_eq!(mail.attachments.len(), 1);
+    assert_eq!(
+        mail.attachments[0].filename, "Bob's report.pdf",
+        "普通 continuation 的单引号须原样保留，不得当作 charset 分隔符"
+    );
+}
+
+/// R39 P3：相邻 encoded-word 之间的 U+3000/NBSP 不是 LWS，须原样保留。
+/// R38 的空白保留逻辑被 `!trimmed.starts_with("=?")` 整段跳过，导致
+/// `你　好` 变成 `你好`。
+#[test]
+fn r39_adjacent_encoded_words_unicode_space_preserved() {
+    // 直接驱动 decode_adjacent_encoded_words：parse_incoming 的 mailparse
+    // get_value_raw 会先处理头字节，走不到这里的相邻词分支。
+    // 你 = 5L2g=；好 = 5aW9=；中间 U+3000 = E3 80 80（非 LWS，须保留）
+    let raw = b"=?UTF-8?B?5L2g?=\xE3\x80\x80=?UTF-8?B?5aW9?=".to_vec();
+    let out = decode_adjacent_encoded_words(&raw)
+        .expect("相邻 encoded-word 须走合并解码路径");
+    assert_eq!(out, "你\u{3000}好", "相邻词之间的全角空格须原样保留：{out:?}");
+
+    // 对照：ASCII 空格属 RFC 允许的 LWS，可忽略
+    let raw_ascii = b"=?UTF-8?B?5L2g?= =?UTF-8?B?5aW9?=".to_vec();
+    let out_ascii = decode_adjacent_encoded_words(&raw_ascii)
+        .expect("ASCII LWS 相邻词也须走合并路径");
+    assert_eq!(out_ascii, "你好", "ASCII LWS 可忽略：{out_ascii:?}");
+}
