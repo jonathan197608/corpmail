@@ -343,6 +343,16 @@ describe('04 列表筛选与批量操作', () => {
     await goto('/?from=%E5%BC%A0%E4%BC%9F') // 张伟
     await waitBoot()
     await waitMailRows() // T4
+    // R40：ui:// 整页导航的首帧可能是上一页旧 DOM（刚清除筛选恢复的 3 行）。
+    // waitBoot 只证明 boot 页不在，waitMailRows 只证明有行，二者都拦不住
+    // 读旧 DOM。必须等筛选结果本身（1 行 + 目标主题）出现再断言。
+    await browser.waitUntil(
+      async () => {
+        const filtered = await $$('.mail-row')
+        return filtered.length === 1 && (await subjectOf(filtered[0])).includes('欢迎使用')
+      },
+      { timeoutMsg: 'from=张伟 筛选未生效，仍读旧 DOM' },
+    )
     const rows = await $$('.mail-row')
     expect(rows.length).toBe(1)
     expect(await subjectOf(rows[0])).toContain('欢迎使用')

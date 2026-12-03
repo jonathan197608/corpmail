@@ -2645,3 +2645,34 @@ fn r39_write_replace_at_preserves_target_permissions() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"NEW");
     cleanup(&dir);
 }
+
+#[test]
+fn r40_windows_perm_inherit_guard() {
+    // R40 P2：Windows 的 std::fs::Permissions 只有 READONLY 一位。R39 把目标
+    // 权限无差别复制到 tmp，会让覆盖只读目标失败后 tmp 也删不掉——邮件正文
+    // 明文临时文件永久残留。权限继承必须被 #[cfg(not(windows))] 圈住，且
+    // chmod 失败不得吞掉（静默放宽权限比保存失败更糟）。
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mail/mod.rs"),
+    )
+    .expect("mod.rs 可读");
+    let start = src
+        .find("pub(crate) fn write_replace_at(")
+        .expect("write_replace_at 存在");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").map(|i| i + 2).unwrap_or(body.len())];
+    let inherit = body
+        .find("std::fs::set_permissions(&tmp, md.permissions())")
+        .expect("Unix 权限继承仍须存在");
+    let cfg = body[..inherit]
+        .rfind("#[cfg(not(windows))]")
+        .expect("权限继承必须限定非 Windows，避免只读 tmp 残留");
+    let guard = body[..inherit]
+        .rfind("if let Ok(md) = std::fs::symlink_metadata(path)")
+        .expect("继承前须 symlink_metadata 判普通文件");
+    assert!(cfg < guard, "cfg 守卫必须在继承块之前：{body}");
+    assert!(
+        !body.contains("let _ = std::fs::set_permissions(&tmp"),
+        "chmod 失败不得静默吞掉，否则覆盖写会放宽隐私文件权限：{body}"
+    );
+}

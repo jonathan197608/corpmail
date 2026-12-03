@@ -37,10 +37,13 @@ MUTATIONS = {
     # P1：落盘权限继承删除（覆盖 chmod 600 后变 644）
     "replace_perm_inherit_dropped": (
         "src-tauri/src/mail/mod.rs",
-        """                if let Ok(md) = std::fs::symlink_metadata(path)
+        """                #[cfg(not(windows))]
+                if let Ok(md) = std::fs::symlink_metadata(path)
                     && md.is_file()
+                    && let Err(err) = std::fs::set_permissions(&tmp, md.permissions())
                 {
-                    let _ = std::fs::set_permissions(&tmp, md.permissions());
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
                 }
 """,
         "",
@@ -60,12 +63,12 @@ MUTATIONS = {
     # P2：autosave handler 提前落地删除 → 补发重复注入大图
     "autosave_handler_landing_dropped": (
         "ui-dist/app.js",
-        """                        if (typeof mbxLandInlinePreparation === 'function') {
-                            var iconfig = info && info.requestConfig;
-                            if (mbxLandInlinePreparation(iconfig, xhr, true) && iconfig) {
-                                iconfig.__mbxInlineLanded = true;
-                            }
+        """                    if (ok && typeof mbxLandInlinePreparation === 'function') {
+                        var iconfig = info && info.requestConfig;
+                        if (mbxLandInlinePreparation(iconfig, xhr, true) && iconfig) {
+                            iconfig.__mbxInlineLanded = true;
                         }
+                    }
 """,
         "",
         node_test("r39-autosave-inline-race.test.mjs"),

@@ -2026,24 +2026,28 @@ function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
                 handler: function (_elt, info) {
                     var xhr = info && info.xhr;
                     var ok = mbxAutosaveRespOk(xhr);
+                    var skipped = 0;
+                    // R39 P2：handler 先于 htmx:afterRequest，autosave 在途新编辑
+                    // 触发的补发递归就在本 handler 内发起。若等 afterRequest 才
+                    // 落地编辑器原图，补发请求的 configRequest 会再次把同一张
+                    // 大图塞进 inline_images → 同一图落两份附件。故成功响应在
+                    // 这里按 info.requestConfig（= afterRequest.detail 对象）提前
+                    // 落地并建提示，afterRequest 见到 __mbxInlineLanded 直接 no-op。
+                    // R40 P3：落地只以「写成功」为判据，不能绑 draft_id>0。
+                    // 2xx 非 JSON / {"ok":true} 无 draft_id 的异常成功响应下，
+                    // draft_id 回填分支会跳过，但 finish() 的 changed 补发照样发生；
+                    // 若此时不落地，补发请求会把原图再上传一次。
+                    if (ok && typeof mbxLandInlinePreparation === 'function') {
+                        var iconfig = info && info.requestConfig;
+                        if (mbxLandInlinePreparation(iconfig, xhr, true) && iconfig) {
+                            iconfig.__mbxInlineLanded = true;
+                        }
+                    }
                     var res = null;
                     if (ok) {
                         try { res = JSON.parse(xhr.responseText); } catch (e) { res = null; }
                     }
-                    var skipped = 0;
                     if (ok && res && res.ok && res.draft_id > 0) {
-                        // R39 P2：handler 先于 htmx:afterRequest，autosave 在途新编辑
-                        // 触发的补发递归就在本 handler 内发起。若等 afterRequest 才
-                        // 落地编辑器原图，补发请求的 configRequest 会再次把同一张
-                        // 大图塞进 inline_images → 同一图落两份附件。故成功响应在
-                        // 这里按 info.requestConfig（= afterRequest.detail 对象）提前
-                        // 落地并建提示，afterRequest 见到 __mbxInlineLanded 直接 no-op。
-                        if (typeof mbxLandInlinePreparation === 'function') {
-                            var iconfig = info && info.requestConfig;
-                            if (mbxLandInlinePreparation(iconfig, xhr, true) && iconfig) {
-                                iconfig.__mbxInlineLanded = true;
-                            }
-                        }
                         // 第十二轮回归修复：不在 handler 里直接写 hint——trigger() 的
                         // .then 会无条件写「已自动保存」覆盖掉提示。统一把 skipped
                         // 交给 resolve 值，由消费端一处渲染（迁移 flush 路径同样受益）。

@@ -3498,13 +3498,22 @@ pub(crate) fn write_replace_at(path: &Path, bytes: &[u8]) -> std::io::Result<()>
             Ok(()) => {
                 // R39 P1：rename 用新 inode 替换目录项，目标原有权限会被
                 // 临时文件的默认权限（0666 & ~umask）取代——R36 的 O_TRUNC
-                // 会保留 chmod 600。覆盖已有普通文件时继承其权限，避免
-                // 用户刻意收紧的隐私文件被静默放宽。软链/目录不继承：
+                // 会保留 chmod 600。Unix 上覆盖已有普通文件时继承其权限，
+                // 避免用户刻意收紧的隐私文件被静默放宽。软链/目录不继承：
                 // rename 仍只替换链目录项，不跟随写穿（R37 语义不变）。
+                // R40 P2：Windows 上 std::fs::Permissions 只承载 READONLY，
+                // 继承它会让 rename 覆盖只读目标失败（ACCESS_DENIED），且失败
+                // 清理的 remove_file 也删不掉只读 tmp——含邮件正文的临时文件
+                // 永久残留。Windows 分支不继承，tmp 恒可写，rename 失败必能
+                // 清理；DACL 无法用标准库保留，见 R40 审计报告的已知限制。
+                // chmod 失败必须上抛，不能静默放宽权限后照常 rename。
+                #[cfg(not(windows))]
                 if let Ok(md) = std::fs::symlink_metadata(path)
                     && md.is_file()
+                    && let Err(err) = std::fs::set_permissions(&tmp, md.permissions())
                 {
-                    let _ = std::fs::set_permissions(&tmp, md.permissions());
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
                 }
                 if let Err(err) = std::fs::rename(&tmp, path) {
                     let _ = std::fs::remove_file(&tmp);

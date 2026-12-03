@@ -21,7 +21,8 @@ const AUTOSAVE_END = '// --- A10 migration draft flush core END ---';
 const BIG_IMG = '<img src="data:image/png;base64,' + 'A'.repeat(2100) + '">';
 const PLACEHOLDER = '〔图片超过 2MB，已转为附件：image.png〕';
 
-function harness() {
+function harness(harnessOpts) {
+    harnessOpts = harnessOpts || {};
     const listeners = {};
     const hidden = { value: '' };
     const card = {
@@ -111,7 +112,9 @@ function harness() {
                 // 模拟 handler（M(r,H)）同步触发，info === H（含 requestConfig）
                 const xhr = {
                     status: 200,
-                    responseText: JSON.stringify({ ok: true, draft_id: 7, keep_ids: [5] }),
+                    responseText: harnessOpts.responseText === undefined
+                        ? JSON.stringify({ ok: true, draft_id: 7, keep_ids: [5] })
+                        : harnessOpts.responseText,
                 };
                 opts.handler?.(null, { xhr, requestConfig: config });
                 req.fired = true;
@@ -146,6 +149,19 @@ test('autosave 成功补发：handler 内提前落地，补发请求不再二次
         assert.equal(second.inlineCount, 0, '补发请求不得再次注入同一张大图');
         assert.ok(!h.editor.html.includes('data:image/png;base64,'), '编辑器图片须已落地为占位');
     });
+});
+
+test('R40 异常成功响应（2xx 非 JSON / 无 draft_id）也须提前落地，补发不重复注入大图', async () => {
+    for (const responseText of ['autosave ok', '{"ok":true}']) {
+        const h = harness({ responseText });
+        const first = h.ctx.mbxAutosaveRequest(h.form, h.ctx.document, h.ctx.htmx, 8000);
+        h.hidden.value = '<p>正文（新文字）</p>' + BIG_IMG;
+        h.ctx.mbxAutosaveRequest(h.form, h.ctx.document, h.ctx.htmx, 8000);
+        await first;
+        assert.ok(h.requests.length >= 2, `应发生一次补发：${responseText}`);
+        assert.equal(h.requests[1].inlineCount, 0, `补发不得重复注入同一张大图：${responseText}`);
+        assert.ok(!h.editor.html.includes('data:image/png;base64,'), `编辑器图片须已落地：${responseText}`);
+    }
 });
 
 test('失败响应不提前落地：编辑器原图保留，无 __mbxInlineLanded 标记', () => {
