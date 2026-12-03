@@ -116,8 +116,17 @@ function harness(harnessOpts) {
                         ? JSON.stringify({ ok: true, draft_id: 7, keep_ids: [5] })
                         : harnessOpts.responseText,
                 };
-                opts.handler?.(null, { xhr, requestConfig: config });
-                req.fired = true;
+                // R41：真实 htmx 的 handler/afterRequest 在请求返回之后才触发。
+                // 测试桩必须异步派发，否则首请求在测试第二次调用前就已 settle，
+                // in-flight 合并与 finish() 的 changed 补发路径根本走不到。
+                Promise.resolve().then(() => {
+                    opts.handler?.(null, { xhr, requestConfig: config });
+                    const after = listeners['htmx:afterRequest'] || [];
+                    after.slice().forEach((f) => f({
+                        detail: { xhr, requestConfig: config, path: url },
+                    }));
+                    req.fired = true;
+                });
                 return Promise.resolve();
             },
         },
@@ -148,6 +157,7 @@ test('autosave 成功补发：handler 内提前落地，补发请求不再二次
         const second = h.requests[1];
         assert.equal(second.inlineCount, 0, '补发请求不得再次注入同一张大图');
         assert.ok(!h.editor.html.includes('data:image/png;base64,'), '编辑器图片须已落地为占位');
+        assert.ok(h.ctx.document.querySelector('.compose-note-inline'), '补发 afterRequest 不得清掉 handler 刚建的提示');
     });
 });
 
@@ -161,6 +171,7 @@ test('R40 异常成功响应（2xx 非 JSON / 无 draft_id）也须提前落地�
         assert.ok(h.requests.length >= 2, `应发生一次补发：${responseText}`);
         assert.equal(h.requests[1].inlineCount, 0, `补发不得重复注入同一张大图：${responseText}`);
         assert.ok(!h.editor.html.includes('data:image/png;base64,'), `编辑器图片须已落地：${responseText}`);
+        assert.ok(h.ctx.document.querySelector('.compose-note-inline'), `补发 afterRequest 不得清提示：${responseText}`);
     }
 });
 

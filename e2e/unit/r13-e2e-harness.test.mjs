@@ -2,7 +2,7 @@
 // 用静态结构断言钉死——这些是 wdio 配置/spec 层，无法用 vm 桩执行。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -179,7 +179,8 @@ test('R38 收件状态条空闲阶段节点必须先等挂载再断言，避免 
     assert.ok(idleAt >= 0, 'idle 取样必须存在');
     const before = block.slice(0, assertAt);
     // R39 P3：先剥注释行——注释里伪造 waitUntil/fs-* 不得满足护栏。
-    // R40 P2：再剥块注释与字符串字面量之外的死代码，避免注释/字符串伪造 DOM 查询。
+    // R40/R41：再剥块注释；字符串字面量不参与 DOM 查询匹配，故下面要求带
+    // 接收者 el?.querySelector 形态并显式拒绝字面量伪造。
     const code = before
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .split('\n').filter((l) => !l.trimStart().startsWith('//')).join('\n');
@@ -198,7 +199,7 @@ test('R38 收件状态条空闲阶段节点必须先等挂载再断言，避免 
     for (const kind of ['err', 'new', 'dim']) {
       assert.match(
         callback,
-        new RegExp("querySelector\\(\\s*['\"]\\.fs-" + kind + "['\"]\\s*\\)"),
+        new RegExp("el\\?\\.querySelector\\(\\s*['\"]\\.fs-" + kind + "['\"]\\s*\\)"),
         `等待条件必须真正查询 .fs-${kind} 节点，不能留死字符串`,
       );
     }
@@ -206,26 +207,43 @@ test('R38 收件状态条空闲阶段节点必须先等挂载再断言，避免 
     assert.doesNotMatch(callback, /dataset\.running\s*===\s*['"]false['"]/, '不得用 running=false 的 no-op 等待替代 fs-* 节点挂载');
 });
 
-test('R40 B12 发件人检索须等筛选结果本身出现，不能读 ui:// 首帧旧 DOM', () => {
+test('R40/R41 B12 发件人检索须在断言前等筛选结果本身出现，不能读 ui:// 首帧旧 DOM', () => {
     const src = read('e2e/specs/04-list.spec.mjs');
     const start = src.indexOf("it('B12 高级检索·发件人");
     assert.ok(start >= 0, 'B12 用例存在');
     const end = src.indexOf("it('B13", start);
     const body = src.slice(start, end > 0 ? end : src.length);
-    assert.match(body, /waitUntil\(/, 'B12 须等筛选结果挂载，不能只靠 waitBoot 负向断言');
-    assert.match(body, /length === 1/, 'B12 须等筛选后的行数');
-    assert.match(body, /欢迎使用/, 'B12 须等目标邮件主题，避免读到上一页 3 行旧 DOM');
+    const code = body
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n').filter((l) => !l.trimStart().startsWith('//')).join('\n');
+    const waitAt = code.indexOf('waitUntil(');
+    assert.ok(waitAt >= 0, 'B12 须等筛选结果挂载，不能只靠 waitBoot 负向断言');
+    const assertAt = code.indexOf('expect(rows.length)');
+    assert.ok(assertAt > waitAt, '筛选结果等待必须在行数断言之前');
+    const waitBody = code.slice(waitAt, assertAt);
+    assert.match(waitBody, /\$\$\('\.mail-row'\)/, '等待 callback 须真正查询 .mail-row');
+    assert.match(waitBody, /subjectOf\(/, '等待 callback 须检查目标主题');
+    assert.match(waitBody, /length === 1/, 'B12 须等筛选后的行数');
+    assert.match(waitBody, /欢迎使用/, 'B12 须等目标邮件主题，避免读到上一页 3 行旧 DOM');
 });
 
-test('R40 硬约束文档 R35 段不得残留按 form 暂存的过期契约', () => {
-    const p = join(root, '.workbuddy/audit/PROJECT_INVARIANTS_FULL.md');
-    if (!existsSync(p)) return; // 仓库 clone 不含本地审计文档时跳过
-    const src = readFileSync(p, 'utf8');
-    const start = src.indexOf('## R35 硬约束');
-    assert.ok(start >= 0, 'R35 段存在');
-    const end = src.indexOf('## R36 硬约束', start);
-    const body = src.slice(start, end > 0 ? end : src.length);
-    assert.doesNotMatch(body, /按 form 暂存快照/, 'R35 段不得残留过期契约，按旧文本改回会造成 R38 串线');
-    assert.match(body, /WeakMap<configRequest\.detail/, 'R35 段须指向 R38/R39 的请求实例键');
-    assert.match(body, /draft_id>0/, 'R35 段须写明落地判据不得绑 draft_id');
+test('R40/R41 大图提前落地判据不得绑 draft_id，补发须继承已落地标记', () => {
+    // R41 P2：硬约束文档在 .gitignore 内，护栏改指向已跟踪的 app.js，
+    // 避免干净 clone 里锚点自检假红、护栏静默跳过。
+    const src = read('ui-dist/app.js');
+    const start = src.indexOf('function mbxAutosaveRequest(');
+    const end = src.indexOf('// --- A10 migration draft flush core END ---', start);
+    assert.ok(start >= 0 && end > start, 'autosave core 存在');
+    const body = src.slice(start, end);
+    assert.match(
+      body,
+      /if \(ok && typeof mbxLandInlinePreparation === 'function'\)/,
+      '提前落地须以写成功为判据，不能绑 draft_id',
+    );
+    assert.doesNotMatch(
+      body,
+      /draft_id\s*>\s*0\s*&&\s*typeof mbxLandInlinePreparation/,
+      '异常成功响应（无草稿 ID）也必须提前落地',
+    );
+    assert.match(body, /MBX_AUTOSAVE_NEXT_INLINE_LANDED/, '补发须继承已落地标记，避免 afterRequest 清提示');
 });

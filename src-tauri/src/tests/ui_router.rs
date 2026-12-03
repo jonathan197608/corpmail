@@ -917,6 +917,67 @@ fn r31_attachment_view_inlines_avif_and_rejects_non_whitelist_images() {
 }
 
 #[test]
+fn r41_attachment_view_infers_image_mime_from_filename_when_header_is_octet_stream() {
+    // R41 P2：邮件头常把真实图片标成 application/octet-stream，preview_kind_of
+    // 按扩展名判 img 显示预览按钮，view 端点却只认头里的 MIME → 落下载分支破图。
+    let (state, dir) = temp_state("r41-view-mime");
+    state
+        .set_batch(&[(keys::ACCOUNT_PREFIX, "demo"), (keys::DISPLAY_NAME, "张伟")])
+        .unwrap();
+    let id = mail::save_draft(
+        &state,
+        &mail::DraftInput {
+            id: None,
+            from_addr: "demo@chinatelecom.cn".into(),
+            from_name: "张伟".into(),
+            to_addrs: "peer@x.cn".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "R41 预览用例".into(),
+            body_text: "见附件".into(),
+            in_reply_to: None,
+            scheduled_at: 0,
+        },
+    )
+    .unwrap();
+    let png = dir.join("截图.png");
+    std::fs::write(&png, b"fake-png-bytes").unwrap();
+    mail::add_attachments(&state, id, &[png.to_str().unwrap().into()]).unwrap();
+    state.with_conn(|c| {
+        c.execute_batch(&format!(
+            "UPDATE attachments SET mime='application/octet-stream' WHERE email_id={id}"
+        ))
+        .unwrap();
+    });
+    let tester = FakeTester {
+        smtp_ok: true,
+        imap_ok: true,
+    };
+    let html = body(&route(
+        &state,
+        &assets(),
+        &req("GET", &format!("/emails/{id}"), b""),
+        &tester,
+    ));
+    assert!(html.contains("attachments/1/view"), "png 须显示预览按钮：{html}");
+    let resp = route(
+        &state,
+        &assets(),
+        &req("GET", &format!("/emails/{id}/attachments/1/view"), b""),
+        &tester,
+    );
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.content_type, "image/png", "须按扩展名推断白名单 MIME：{}", resp.content_type);
+    assert_eq!(resp.body, b"fake-png-bytes");
+    assert!(
+        !resp.extra_headers
+            .iter()
+            .any(|(k, _)| k == "Content-Disposition"),
+        "图片须内联，不得强制下载"
+    );
+}
+
+#[test]
 fn attachment_view_serves_bytes_with_safe_mime() {
     let (state, dir) = temp_state("m5-preview");
     state

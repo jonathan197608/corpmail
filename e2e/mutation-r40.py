@@ -65,6 +65,7 @@ LANDING_BLOCK = """                    if (ok && typeof mbxLandInlinePreparation
                         var iconfig = info && info.requestConfig;
                         if (mbxLandInlinePreparation(iconfig, xhr, true) && iconfig) {
                             iconfig.__mbxInlineLanded = true;
+                            inflight.inlineLanded = true;
                         }
                     }
 """
@@ -150,12 +151,14 @@ MUTATIONS = {
         "",
         node_test("r13-e2e-harness.test.mjs"),
     ),
-    # P3：硬约束文档 R35 段回退过期契约 → 静态护栏须拦住
-    "r40_doc_r35_contract_reverted": (
-        ".workbuddy/audit/PROJECT_INVARIANTS_FULL.md",
-        """准备数据按 `WeakMap<configRequest.detail, prepared>` 绑定（见 R38/R39 段）""",
-        """按 form 暂存快照""",
-        node_test("r13-e2e-harness.test.mjs"),
+    # R41 P2：补发继承「已落地」标记删除 → 补发 afterRequest 清掉刚建提示
+    # （目标改为已跟踪的 app.js；.workbuddy 审计文档不该成为门禁依赖）
+    "r41_inline_landed_token_dropped": (
+        "ui-dist/app.js",
+        """                if (inflight.inlineLanded) MBX_AUTOSAVE_NEXT_INLINE_LANDED = true;
+""",
+        "",
+        node_test("r39-autosave-inline-race.test.mjs"),
     ),
 }
 
@@ -167,6 +170,9 @@ def main():
     name = sys.argv[1]
     rel, old, new, (cwd, argv) = MUTATIONS[name]
     path = ROOT / rel
+    if not path.exists():
+        print(f"变异目标文件不存在（锚点错误）：{rel}", file=sys.stderr)
+        return 2
     original = path.read_text(encoding="utf-8")
     count = original.count(old)
     if count != 1:

@@ -17,6 +17,45 @@ fn sanitize_html_removes_xss_vectors() {
 }
 
 #[test]
+fn r41_protocol_relative_remote_images_go_through_proxy() {
+    // R41 P2：协议相对 URL（//host/path）在 WebView 里会按页面 scheme
+    // 直连第三方，绕过代理端的 SSRF 校验与「不直连远程图」隐私开关。
+    let out = sanitize_html(r#"<img src="//tracker.example/p.png">"#);
+    assert!(
+        out.contains("/proxy/image?url=https%3A%2F%2Ftracker.example%2Fp.png"),
+        "img src 的协议相对 URL 须按 https 绝对化后走代理：{out}"
+    );
+    assert!(!out.contains("src=\"//"), "不得放行直连第三方的协议相对 URL：{out}");
+    let css = sanitize_html(r#"<div style="background:url(//tracker.example/b.png)">x</div>"#);
+    assert!(
+        css.contains("/proxy/image?url=https%3A%2F%2Ftracker.example%2Fb.png"),
+        "CSS url() 的协议相对 URL 同样须走代理：{css}"
+    );
+    assert!(!css.contains("url(//"), "CSS 不得放行协议相对 URL：{css}");
+}
+
+#[test]
+fn r41_image_mime_of_name_matches_preview_kind() {
+    // R41 P2：preview_kind_of 用扩展名判 img、附件 view 端点也必须能用同一
+    // 扩展名推断白名单 MIME 内联，否则 octet-stream + pic.png 显示按钮却破图。
+    for (name, mime) in [
+        ("pic.png", "image/png"),
+        ("pic.PNG", "image/png"),
+        ("pic.jpg", "image/jpeg"),
+        ("pic.jpeg", "image/jpeg"),
+        ("pic.gif", "image/gif"),
+        ("pic.webp", "image/webp"),
+        ("pic.bmp", "image/bmp"),
+        ("pic.avif", "image/avif"),
+    ] {
+        assert_eq!(image_mime_of_name(name), Some(mime), "{name} 推断 MIME");
+        assert_eq!(preview_kind_of("application/octet-stream", name), "img", "{name}");
+    }
+    assert_eq!(image_mime_of_name("pic.ico"), None);
+    assert_eq!(preview_kind_of("application/octet-stream", "pic.ico"), "");
+}
+
+#[test]
 fn sanitize_html_rewrites_remote_images_to_proxy() {
     let out = sanitize_html(r#"<p><img src="https://img.189.cn/a.png" alt="x"></p>"#);
     assert!(

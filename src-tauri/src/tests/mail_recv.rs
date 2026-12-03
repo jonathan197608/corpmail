@@ -1670,3 +1670,18 @@ fn r39_adjacent_encoded_words_unicode_space_preserved() {
         .expect("ASCII LWS 相邻词也须走合并路径");
     assert_eq!(out_ascii, "你好", "ASCII LWS 可忽略：{out_ascii:?}");
 }
+
+/// R41 P2：单个畸形 encoded-word 不得否决整头。此前 decode_part 的 `?`
+/// 会让整函数返回 None，跨字节切分的 UTF-8 主题因尾部一个坏 base64 词
+/// 整头回退 mailparse，退化为 U+FFFD 乱码。
+#[test]
+fn r41_malformed_encoded_word_keeps_good_prefix() {
+    // 你 = E4 BD A0 + E5（5L2g5Q==），好 = A5 BD（pb0=），第三词 base64 非法
+    let raw = b"=?UTF-8?B?5L2g5Q==?= =?UTF-8?B?pb0=?= =?GBK?B?!!?=".to_vec();
+    let out = decode_adjacent_encoded_words(&raw)
+        .expect("前两个好词须成功合并，坏词只做字面保留");
+    // 坏词前的 ASCII LWS 按 RFC2047 相邻词规则忽略，坏词本身字面保留；
+    // 关键是好词已成功合并，不再退化为整头 U+FFFD。
+    assert_eq!(out, "你好=?GBK?B?!!?=", "坏词不得污染已解码前缀：{out:?}");
+    assert!(!out.contains('\u{FFFD}'), "不得出现替换符：{out:?}");
+}

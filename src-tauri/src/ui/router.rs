@@ -3508,12 +3508,24 @@ fn attachment_view(state: &AppState, req: &Req) -> Resp {
             let mime = view.mime.trim().to_ascii_lowercase();
             let (content_type, inline) = if view.preview_kind == "text" {
                 ("text/plain; charset=utf-8".to_string(), true)
-            } else if view.preview_kind == "img" && allowed_image_mime(&mime) {
+            } else if view.preview_kind == "img" {
                 // R31：与 /proxy/image 共用同一白名单。此前这里只放行 5 种，
                 // 而 preview_kind_of 对任何 image/*（除 svg）都判 img，且代理
                 // 路径已放行 avif——收到 avif/tiff 附件点击预览必破图。
                 // allowed_image_mime 含 avif、去参数、小写化并排除 SVG。
-                (mime, true)
+                // R41：preview_kind_of 用扩展名把 octet-stream/空 MIME 的
+                // `pic.png` 判成 img，但头里的 MIME 不在白名单；这里必须按
+                // 同一扩展名推断白名单 MIME 内联，否则按钮存在却落下载分支。
+                if allowed_image_mime(&mime) {
+                    (mime, true)
+                } else {
+                    match mail::image_mime_of_name(&view.filename)
+                        .or_else(|| mail::image_mime_of_name(&view.save_name))
+                    {
+                        Some(inferred) => (inferred.to_string(), true),
+                        None => ("application/octet-stream".to_string(), false),
+                    }
+                }
             } else if view.preview_kind == "pdf" {
                 ("application/pdf".to_string(), true)
             } else {

@@ -67,6 +67,7 @@ MUTATIONS = {
                         var iconfig = info && info.requestConfig;
                         if (mbxLandInlinePreparation(iconfig, xhr, true) && iconfig) {
                             iconfig.__mbxInlineLanded = true;
+                            inflight.inlineLanded = true;
                         }
                     }
 """,

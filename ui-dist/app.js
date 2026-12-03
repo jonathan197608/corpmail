@@ -1893,6 +1893,13 @@ document.body.addEventListener('htmx:configRequest', function (ev) {
     var form = mbxComposeForm(detail.elt);
     var hidden = document.getElementById('body-html');
     if (mbxEditor && form && hidden && form.contains(hidden) && detail.parameters) {
+        // R41 P2：autosave 在途编辑触发的补发是同一次用户操作的内部续请求，
+        // 首请求 handler 已提前落地大图时继承「已落地」标记，避免补发的
+        // afterRequest 走「清旧提示」分支抹掉刚建的「已转附件」提示。
+        if (typeof MBX_AUTOSAVE_NEXT_INLINE_LANDED !== 'undefined' && MBX_AUTOSAVE_NEXT_INLINE_LANDED) {
+            MBX_AUTOSAVE_NEXT_INLINE_LANDED = false;
+            detail.__mbxInlineLanded = true;
+        }
         var prepared = mbxPrepareInlineImages();
         // R38：detail 即 configRequest 的 detail 对象，htmx 在 afterRequest
         // 中通过 detail.requestConfig 回传同一实例，作为请求级唯一键。
@@ -1929,6 +1936,8 @@ var MBX_AUTOSAVE_SEQ = 0;
 // 第九轮 P2-3：合并不等于吞掉新内容——在途期间表单值变化时记 changed，
 // 在途结束后立刻补发一次（此时重新采集快照，取到的就是最新内容）。
 var MBX_AUTOSAVE_INFLIGHT = [];
+// R41 P2：紧随其后的补发请求是否继承「已落地」标记（由 configRequest 消费）。
+var MBX_AUTOSAVE_NEXT_INLINE_LANDED = false;
 
 // 第十一轮 P1-2：后端写失败仍回 HTTP 200 + {"ok":false}（compose_autosave
 // 的 Err 分支），只判 status 会把失败当成功、显示「已自动保存」掩盖静默丢编辑。
@@ -1993,6 +2002,7 @@ function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
             // 第九轮 P2-3：在途期间有新编辑且本次成功，补发一次；补发时重新采集
             // FormData，取到的是最终内容。失败不补发——下次防抖会重试。
             if (r.ok && changed && form.isConnected !== false) {
+                if (inflight.inlineLanded) MBX_AUTOSAVE_NEXT_INLINE_LANDED = true;
                 mbxAutosaveRequest(form, doc, htx, timeoutMs).then(resolve);
                 return;
             }
@@ -2041,6 +2051,7 @@ function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
                         var iconfig = info && info.requestConfig;
                         if (mbxLandInlinePreparation(iconfig, xhr, true) && iconfig) {
                             iconfig.__mbxInlineLanded = true;
+                            inflight.inlineLanded = true;
                         }
                     }
                     var res = null;

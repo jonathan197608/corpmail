@@ -244,9 +244,9 @@ pub fn sanitize_html(raw: &str) -> String {
                 match (element, attribute) {
                     // 图片：远程 → 代理改写；内嵌 data:image/* 放行；其余 data: 移除
                     ("img", "src") => {
-                        if is_remote_http_url(v) {
+                        if let Some(remote) = remote_url_for_proxy(v) {
                             let enc: String =
-                                url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
+                                url::form_urlencoded::byte_serialize(remote.as_bytes()).collect();
                             Some(std::borrow::Cow::Owned(format!("/proxy/image?url={enc}")))
                         } else if lower.starts_with("data:image/") {
                             Some(std::borrow::Cow::Borrowed(value))
@@ -271,10 +271,20 @@ pub fn sanitize_html(raw: &str) -> String {
     SANITIZER.clean(raw).to_string()
 }
 
-/// 是否 http(s) 远程 URL（用于图片代理改写）
-fn is_remote_http_url(v: &str) -> bool {
-    let lower = v.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+/// 可走本机代理的远程 URL（用于图片代理改写）。
+/// R41：协议相对 URL `//host/path` 必须按 https 绝对化后再编码——它在 WebView
+/// 中会按页面 scheme 解析为直连第三方的绝对 URL，若当普通相对路径放行，
+/// 既暴露阅读指纹，又绕过代理端的 SSRF 校验（url::Url::parse 不接受 `//host`）。
+fn remote_url_for_proxy(v: &str) -> Option<String> {
+    let t = v.trim();
+    if t.starts_with("//") {
+        return Some(format!("https:{t}"));
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(t.to_string());
+    }
+    None
 }
 
 /// CSS `url(...)` 远程资源改写（审计 L3）：
@@ -332,9 +342,9 @@ fn rewrite_css_urls(css: &str) -> String {
             if close < chars.len() && chars[close] == ')' {
                 let url: String = chars[start..end].iter().collect();
                 let trimmed = url.trim();
-                if is_remote_http_url(trimmed) {
+                if let Some(remote) = remote_url_for_proxy(trimmed) {
                     let enc: String =
-                        url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+                        url::form_urlencoded::byte_serialize(remote.as_bytes()).collect();
                     out.push_str(&format!("url(\"/proxy/image?url={enc}\")"));
                 } else {
                     // 非远程（data:、相对、cid 等）：整段原样
@@ -2492,6 +2502,28 @@ pub fn inline_image_mime(mime: &str) -> bool {
     )
 }
 
+/// R41：按文件名扩展名推断可内联图片 MIME，作为 `preview_kind_of` 与附件 view
+/// 端点共用的单一真源。邮件头常把真实图片标成 `application/octet-stream`，
+/// 若 view 端点只认头里的 MIME，详情页显示预览按钮却返回下载响应（破图）。
+pub fn image_mime_of_name(name: &str) -> Option<&'static str> {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
 /// 附件预览方式判定（M5）：MIME 优先；MIME 缺失或为 octet-stream 时按文件扩展名兜底
 /// （真实邮件附件头常不规范）；text/html 与 image/svg+xml 归入不可预览
 /// （内嵌渲染会执行脚本）
@@ -2504,6 +2536,11 @@ fn preview_kind_of(mime: &str, filename: &str) -> &'static str {
         .trim()
         .to_ascii_lowercase();
     if m.is_empty() || m == "application/octet-stream" {
+        // R41：图片扩展名判定走 image_mime_of_name，与附件 view 端点共用，
+        // 杜绝「预览按钮判 img、view 端点判下载」的口径分叉。
+        if image_mime_of_name(filename).is_some() {
+            return "img";
+        }
         let ext = filename
             .rsplit('.')
             .next()
@@ -2512,7 +2549,6 @@ fn preview_kind_of(mime: &str, filename: &str) -> &'static str {
         return match ext.as_str() {
             // R31：去掉 ico——它不是 inline_image_mime 白名单成员，留着会让
             // 无 MIME 的 .ico 附件显示预览按钮却拿到 octet-stream 破图。
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" => "img",
             "pdf" => "pdf",
             "txt" | "csv" | "log" | "json" | "xml" | "md" | "yml" | "yaml" | "ini" | "conf"
             | "sql" | "toml" | "ts" | "js" | "css" => "text",

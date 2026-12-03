@@ -990,7 +990,24 @@ fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
             let part = &payload_encoded[..end];
             let cs_lower = cs.to_ascii_lowercase();
             let enc_upper = enc.to_ascii_uppercase();
-            let bytes = decode_part(part, &enc_upper)?;
+            let bytes = match decode_part(part, &enc_upper) {
+                Some(bytes) => bytes,
+                None => {
+                    // R41 P2：一个畸形词不得否决整头。先把此前成功合并的词组
+                    // 结算进 out，再把坏词原始字面量原样保留并继续解析后续词，
+                    // 避免跨字节切分的 UTF-8 主题因后面的坏 base64 整头退化为
+                    // U+FFFD——远端只需附一个坏词就能让主题乱码。
+                    if let Some((gcs, _, gpayload, count)) = group.take() {
+                        out.push_str(&decode_payload(&gcs, &gpayload)?);
+                        merged |= count >= 2;
+                    }
+                    let after_word = &payload_encoded[end + 2..];
+                    let word_end = rest.len() - after_word.len();
+                    out.push_str(&rest[..word_end]);
+                    rest = after_word;
+                    continue;
+                }
+            };
             match group.take() {
                 Some((gcs, genc, mut gpayload, count))
                     if gcs == cs_lower && genc == enc_upper =>
