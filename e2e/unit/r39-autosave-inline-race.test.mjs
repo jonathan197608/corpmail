@@ -98,10 +98,14 @@ function harness(harnessOpts) {
             ajax: (method, url, opts) => {
                 const req = { method, url, opts, inlineCount: 0, fired: false };
                 requests.push(req);
+                // R42 P2 钩子：在指定序号请求发起后同步制造「在途新编辑」，
+                // 让该请求 finish 走 changed 补发分支，复刻多跳补发链。
+                if (harnessOpts.onRequest) harnessOpts.onRequest(requests.length, ctx, hidden);
                 // 复刻 he()：configRequest 同步触发，detail 对象 C 在 afterRequest
                 // 通过 requestConfig 回传同一实例；handler 的 info 也是同一 detail。
                 const config = { elt: form, parameters: {}, path: url, headers: {} };
                 listeners['htmx:configRequest']?.forEach((f) => f({ detail: config }));
+                req.landed = !!config.__mbxInlineLanded;
                 req.inlineCount = (() => {
                     try { return JSON.parse(config.parameters.inline_images || '[]').length; }
                     catch { return 0; }
@@ -123,7 +127,17 @@ function harness(harnessOpts) {
                     opts.handler?.(null, { xhr, requestConfig: config });
                     const after = listeners['htmx:afterRequest'] || [];
                     after.slice().forEach((f) => f({
-                        detail: { xhr, requestConfig: config, path: url },
+                        // R42 P3：真实 htmx 2.0.6 的 afterRequest detail 带
+                        // pathInfo.requestPath，没有裸 path 字段。桩必须复刻，
+                        // 否则 app.js 的 onDone 只走兼容回退分支，把身份判定
+                        // 改成只读 d.path 时测试仍全绿、生产却全挂。
+                        detail: {
+                            xhr,
+                            requestConfig: config,
+                            elt: form,
+                            pathInfo: { requestPath: url },
+                            path: url,
+                        },
                     }));
                     req.fired = true;
                 });
@@ -202,5 +216,52 @@ test('已落地请求再次收到 afterRequest 时 no-op，不清掉刚建的提
     assert.equal(
         h.ctx.document.querySelector('.compose-note-inline'), noteBefore,
         '已落地请求的后半段不得清掉 handler 刚建的成功提示',
+    );
+});
+
+test('R42 P2 链式补发 A→B→C：已落地语义沿链传播，第三跳 afterRequest 不清提示', async () => {
+    let h;
+    // as2（B）发起后同步制造「在途新编辑」：B 的 values 快照已采集，
+    // 此时改 hidden 使下一次采集与快照不同 → B.inflight.changed=true →
+    // finish(B) 走 changed 补发 C，验证 inlineLanded 是否沿链继承。
+    h = harness({
+        onRequest: (n, ctx, hiddenEl) => {
+            if (n === 2) {
+                hiddenEl.value = '<p>编辑2（B 在途）</p>';
+                // 同 form 在途再调用：命中合并分支置 B.inflight.changed=true
+                ctx.mbxAutosaveRequest(ctx.document.querySelector('form') || h.form,
+                    ctx.document, ctx.htmx, 8000);
+            }
+        },
+    });
+    // 第一次请求 A 发起后同步编辑一次，让 A 记 changed → 补发 B。
+    const first = h.ctx.mbxAutosaveRequest(h.form, h.ctx.document, h.ctx.htmx, 8000);
+    h.hidden.value = '<p>编辑1</p>' + BIG_IMG;
+    h.ctx.mbxAutosaveRequest(h.form, h.ctx.document, h.ctx.htmx, 8000);
+    await first;
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert.ok(h.requests.length >= 3, `应发生两段补发 A→B→C，实际 ${h.requests.length}`);
+    assert.equal(h.requests[2].landed, true, '第三跳 configRequest 须继承已落地标记');
+    assert.ok(
+        !h.editor.html.includes('data:image/png;base64,'),
+        '编辑器原图须已落地，任意一跳都不得重复注入大图',
+    );
+    const bigInjections = h.requests.filter((r) => r.inlineCount > 0).length;
+    assert.equal(bigInjections, 1, '大图只在首请求注入一次，补发不得重复');
+    assert.ok(
+        h.ctx.document.querySelector('.compose-note-inline'),
+        '第三跳 afterRequest 不得清掉 handler 建的「已转附件」提示',
+    );
+});
+
+test('R42 P3 afterRequest 身份判定须走真实 htmx 的 pathInfo.requestPath', () => {
+    const src = APP_JS.slice(
+        APP_JS.indexOf('function mbxAutosaveRequest('),
+        APP_JS.indexOf('// --- A10 migration draft flush core END ---'),
+    );
+    assert.match(
+        src,
+        /d\.pathInfo && d\.pathInfo\.requestPath/,
+        'onDone 必须优先读 pathInfo.requestPath，只读 d.path 在真实 htmx 下永不 settle',
     );
 });

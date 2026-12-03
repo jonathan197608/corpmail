@@ -2398,11 +2398,10 @@ fn migration_done_marker_prevents_recovery_from_deleting_migrated_data() {
 #[test]
 #[cfg(unix)]
 fn vacuum_failure_rolls_back_marker_and_snapshot() {
-    // R4：VACUUM INTO 失败必须走回滚块——marker 删除、半成品快照清掉、
-    // 错误如实上报，不能静默残留等下次自愈。
-    // 注入手法：dest/corpmail.db 指向不存在路径的 dangling 符号链接，
-    // exists() 跟随链接为 false（validate 放行），SQLite 打开写入时
-    // CANTOPEN → 快照失败
+    // R4/R42：目标目录内预置悬空软链 corpmail.db → <外部可写路径>。旧实现
+    // exists() 跟随链为 false 放行校验，VACUUM INTO 跟随软链把完整数据库写到
+    // 外部，回滚只 unlink 链本身、外部副本永久残留。R42 改为 symlink_metadata
+    // 判占用，任何同名目录项（含悬空链）都在入口拒绝。
     let base = temp_dir("mig-vacuum-fail");
     let anchor = base.join("anchor");
     std::fs::create_dir_all(&anchor).unwrap();
@@ -2410,21 +2409,24 @@ fn vacuum_failure_rolls_back_marker_and_snapshot() {
 
     let dest = base.join("moved");
     std::fs::create_dir_all(&dest).unwrap();
-    let ghost = base.join("ghost-dir-not-exist");
-    std::os::unix::fs::symlink(ghost.join("corpmail.db"), dest.join("corpmail.db")).unwrap();
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let target = outside.join("corpmail.db");
+    std::os::unix::fs::symlink(&target, dest.join("corpmail.db")).unwrap();
 
     let err = state
         .move_data_dir(dest.to_str().unwrap())
-        .expect_err("VACUUM 必须失败");
-    assert!(err.contains("数据库快照失败"), "{err}");
-    // 回滚块收尾：dangling 链接本身也要清掉（remove_file 删链接，不是 exists() 先判）
+        .expect_err("悬空软链必须在校验阶段被拒绝");
+    assert!(err.contains("corpmail.db"), "{err}");
+    // 外部链目标从未被创建（VACUUM 没有跟随软链写出去）
     assert!(
-        dest.join("corpmail.db").symlink_metadata().is_err(),
-        "半成品快照（含 dangling 链接）必须回滚删除"
+        !target.exists(),
+        "外部路径不得被 VACUUM 写入——软链穿透必须堵死"
     );
+    // 入口拒绝时 marker 尚未写入
     assert!(
         !dest.join(MIGRATION_MARKER).exists(),
-        "VACUUM 失败后不得残留 incomplete 标记（会放大 R3 误删面）"
+        "软链拒绝后不得残留 incomplete 标记"
     );
     assert!(!dest.join(MIGRATION_DONE_MARKER).exists());
     let _ = std::fs::remove_dir_all(&base);
@@ -3499,4 +3501,46 @@ fn r24_healthy_config_with_old_backup_has_no_notice() {
         "本次配置健康时不得因历史备份误报损坏"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r42_migration_target_rejects_symlinks_with_symlink_metadata() {
+    // R42 P1：迁移目标校验此前用 exists()（跟随软链），悬空软链绕过校验后
+    // VACUUM INTO / marker 写入跟随软链写到目标目录外。静态护栏钉死入口与
+    // 快照前都用 symlink_metadata，标记写入用 create_new。
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/state.rs"
+    ))
+    .expect("state.rs 可读");
+    let v = src
+        .split("fn validate_data_dir(")
+        .nth(1)
+        .expect("validate_data_dir 存在")
+        .split("/// 自愈上次中断的迁移产物")
+        .next()
+        .expect("函数体闭合");
+    assert!(
+        v.contains("symlink_metadata(dest_path.join(\"corpmail.db\"))"),
+        "corpmail.db 占用判定必须用 symlink_metadata 拒悬空链：{v}"
+    );
+    assert!(
+        v.contains("symlink_metadata(dest_path.join(\"attachments\"))"),
+        "attachments 占用判定必须用 symlink_metadata：{v}"
+    );
+    assert!(
+        v.contains(".create_new(true)"),
+        "写入探针必须 O_EXCL，防校验→写入窗口被换链：{v}"
+    );
+    let snap = src
+        .split("fn snapshot_db(")
+        .nth(1)
+        .expect("snapshot_db 存在")
+        .split("fn recover_incomplete_migration(")
+        .next()
+        .expect("函数体闭合");
+    assert!(
+        snap.contains("symlink_metadata(dest).is_ok()"),
+        "VACUUM INTO 前必须再查 symlink_metadata 堵 TOCTOU：{snap}"
+    );
 }

@@ -307,12 +307,18 @@ fn keychain_recovery_purges_stale_keyfile_ciphertext() {
 fn keychain_recovery_reports_purge_failure() {
     let c = Connection::open_in_memory().unwrap(); // 故意不建 settings 表
     let account = "c17-nosettings@chinatelecom.cn";
+    // R42 P2：先塞入旧密码（打开设置页时 keychain_get 会预填缓存）。
+    cache_put(account, GetResult::Keychain("旧密码".into()));
     let err = finish_keychain_store(&c, account, "新密码").unwrap_err();
     assert!(
         err.contains("清理本地旧密码失败"),
         "错误应说明真实原因：{err}"
     );
-    assert_eq!(cached(account), None, "失败时不得把新密码写进缓存");
+    assert_eq!(
+        cached(account),
+        Some(GetResult::Keychain("新密码".into())),
+        "R42：keychain 已写入新密码，缓存必须同步新值，不得保留旧值导致本会话持续用旧密码发信",
+    );
     cache_drop(account);
 }
 

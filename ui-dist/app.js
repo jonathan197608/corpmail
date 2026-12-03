@@ -1972,7 +1972,7 @@ function mbxAutosaveSnapshot(form) {
     }
 }
 
-function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
+function mbxAutosaveRequest(form, doc, htx, timeoutMs, inheritedLanded) {
     var values = mbxAutosaveSnapshot(form);
     if (!values) return Promise.resolve({ ok: false, status: 0 });
     for (var qi = 0; qi < MBX_AUTOSAVE_INFLIGHT.length; qi++) {
@@ -1985,7 +1985,17 @@ function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
     var limit = typeof timeoutMs === 'number' ? timeoutMs : MBX_MIG_FLUSH_TIMEOUT_MS;
     var token = 'as' + (++MBX_AUTOSAVE_SEQ);
     var url = '/compose/autosave?__at=' + token;
-    var inflight = { form: form, promise: null, values: values, changed: false };
+    // R42 P2：补发是同一次用户操作的内部续请求，已落地语义必须沿链传播。
+    // 旧实现只在首请求置 MBX_AUTOSAVE_NEXT_INLINE_LANDED，第二跳（B→C）的
+    // inflight.inlineLanded 归零又不再置 token，C 的 afterRequest 走清旧提示
+    // 分支抹掉刚建的「已转附件」提示。用实例字段继承代替一次性全局 token。
+    var inflight = {
+        form: form,
+        promise: null,
+        values: values,
+        changed: false,
+        inlineLanded: !!inheritedLanded,
+    };
     MBX_AUTOSAVE_INFLIGHT.push(inflight);
     inflight.promise = new Promise(function (resolve) {
         var settled = false;
@@ -2002,8 +2012,11 @@ function mbxAutosaveRequest(form, doc, htx, timeoutMs) {
             // 第九轮 P2-3：在途期间有新编辑且本次成功，补发一次；补发时重新采集
             // FormData，取到的是最终内容。失败不补发——下次防抖会重试。
             if (r.ok && changed && form.isConnected !== false) {
+                // R42 P2：沿补发链继承已落地标记，任意一跳的 afterRequest 都
+                // 不会再清掉 handler 刚建的提示；同时保留 token 兜底首跳的
+                // configRequest 时序（它在递归发起前就要拿到标记）。
                 if (inflight.inlineLanded) MBX_AUTOSAVE_NEXT_INLINE_LANDED = true;
-                mbxAutosaveRequest(form, doc, htx, timeoutMs).then(resolve);
+                mbxAutosaveRequest(form, doc, htx, timeoutMs, inflight.inlineLanded).then(resolve);
                 return;
             }
             resolve(r);

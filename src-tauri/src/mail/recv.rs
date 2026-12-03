@@ -965,6 +965,40 @@ fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
         (!decoded.is_empty()).then_some(decoded)
     }
 
+    // R42 P3：把累积词组结算进 out。跨字节切分的 UTF-8 被坏词打断时，组字节
+    // 是半截序列、decode_payload 必然 had_errors；旧实现用 `?` 整头否决，
+    // 丢掉已解前缀和坏词字面，回退 mailparse 后又变 U+FFFD。这里改为能解就
+    // 解、不能解就按原 charset/encoding 把字节重建为 encoded-word 字面保留，
+    // 全程不否决整头——兑现 R41「一个坏词不得否决整头」的承诺。
+    fn push_group_lossy(
+        group: Option<(String, String, Vec<u8>, usize)>,
+        out: &mut String,
+        merged: &mut bool,
+    ) {
+        let Some((gcs, genc, gpayload, count)) = group else {
+            return;
+        };
+        *merged |= count >= 2;
+        if let Some(s) = decode_payload(&gcs, &gpayload) {
+            out.push_str(&s);
+            return;
+        }
+        let encoded = if genc == "B" {
+            base64::engine::general_purpose::STANDARD.encode(&gpayload)
+        } else {
+            let mut q = String::new();
+            for &b in &gpayload {
+                if b == b'_' || b == b'=' || b.is_ascii_control() || !b.is_ascii() {
+                    q.push_str(&format!("={b:02X}"));
+                } else {
+                    q.push(b as char);
+                }
+            }
+            q
+        };
+        out.push_str(&format!("=?{gcs}?{genc}?{encoded}?="));
+    }
+
     // 连续同参词的累积状态：(charset, encoding, 原始字节, 词数)
     let mut group: Option<(String, String, Vec<u8>, usize)> = None;
     let mut merged = false;
@@ -997,9 +1031,14 @@ fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
                     // 结算进 out，再把坏词原始字面量原样保留并继续解析后续词，
                     // 避免跨字节切分的 UTF-8 主题因后面的坏 base64 整头退化为
                     // U+FFFD——远端只需附一个坏词就能让主题乱码。
-                    if let Some((gcs, _, gpayload, count)) = group.take() {
-                        out.push_str(&decode_payload(&gcs, &gpayload)?);
-                        merged |= count >= 2;
+                    // R42 P3：坏词夹在跨字节切分的词之间时，当前组字节本来就不
+                    // 完整（UTF-8 的前半字节在坏词之前、后半在其后）。统一交给
+                    // push_group_lossy：能解就解，不能解就重建 encoded-word 字面。
+                    // 坏词两侧合并本就是多词路径，显式置 merged 保证采纳。
+                    let had_group = group.is_some();
+                    push_group_lossy(group.take(), &mut out, &mut merged);
+                    if had_group {
+                        merged = true;
                     }
                     let after_word = &payload_encoded[end + 2..];
                     let word_end = rest.len() - after_word.len();
@@ -1015,9 +1054,8 @@ fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
                     gpayload.extend_from_slice(&bytes);
                     group = Some((gcs, genc, gpayload, count + 1));
                 }
-                Some((gcs, _, gpayload, count)) => {
-                    out.push_str(&decode_payload(&gcs, &gpayload)?);
-                    merged |= count >= 2;
+                Some(g) => {
+                    push_group_lossy(Some(g), &mut out, &mut merged);
                     group = Some((cs_lower, enc_upper, bytes, 1));
                 }
                 None => group = Some((cs_lower, enc_upper, bytes, 1)),
@@ -1036,13 +1074,15 @@ fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
                 let ascii_only = leading.chars().all(|c| c.is_ascii_whitespace());
                 let adjacent_word = trimmed.starts_with("=?");
                 if !adjacent_word || !ascii_only {
-                    if let Some((cs, _, payload, count)) = group.take() {
-                        out.push_str(&decode_payload(&cs, &payload)?);
+                    if group.is_some() {
+                        push_group_lossy(group.take(), &mut out, &mut merged);
                         // R39 P3：相邻词之间被 Unicode 空白隔开时，两个词各自
                         // 解码（空白插在中间，不能合并字节），但仍属本函数的
                         // 多词路径，必须标记 merged 才会采纳结果——否则回退
                         // 到 mailparse（它不认 U+3000 为 LWS，只会解第一个词）。
-                        merged |= count >= 2 || adjacent_word;
+                        if adjacent_word {
+                            merged = true;
+                        }
                     }
                     if ascii_only {
                         // encoded-word 与普通文本之间：折叠 ASCII LWS 为单空格
@@ -1056,19 +1096,13 @@ fn decode_adjacent_encoded_words(raw: &[u8]) -> Option<String> {
             rest = trimmed;
         } else {
             // 普通文本：先结算当前词组，再原样保留这段文本
-            if let Some((cs, _, payload, count)) = group.take() {
-                out.push_str(&decode_payload(&cs, &payload)?);
-                merged |= count >= 2;
-            }
+            push_group_lossy(group.take(), &mut out, &mut merged);
             let next = rest.find("=?").unwrap_or(rest.len());
             out.push_str(&rest[..next]);
             rest = rest[next..].trim_start();
         }
     }
-    if let Some((cs, _, payload, count)) = group.take() {
-        out.push_str(&decode_payload(&cs, &payload)?);
-        merged |= count >= 2;
-    }
+    push_group_lossy(group.take(), &mut out, &mut merged);
     if !merged {
         return None;
     }

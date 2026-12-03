@@ -460,9 +460,14 @@ fn rollback_keyfile_ciphertext(conn: &Connection, account: &str, prev: Option<St
 /// 删除失败必须上报：keychain 已写成功但旧密文还在，静默返回 Ok 会留下坏态。
 fn finish_keychain_store(conn: &Connection, account: &str, password: &str) -> Result<bool, String> {
     let key = format!("enc:{account}");
-    conn.execute("DELETE FROM settings WHERE k = ?1", [key])
-        .map(|_| ())
-        .map_err(|e| format!("写入 keychain 成功，但清理本地旧密码失败：{e}"))?;
+    if let Err(e) = conn.execute("DELETE FROM settings WHERE k = ?1", [key]).map(|_| ()) {
+        // R42 P2：keychain 此时已写入新密码，DELETE 失败只影响本地旧密文清理。
+        // 旧实现直接 ? 返回，进程内缓存仍保留预填的旧密码（打开设置页时
+        // keychain_get 已把旧值塞进缓存），本会话 retrieve 命中旧值 → 持续用
+        // 旧密码发信直到重启。缓存必须反映凭据真实状态：同步新值后再上报。
+        cache_put(account, GetResult::Keychain(password.to_string()));
+        return Err(format!("写入 keychain 成功，但清理本地旧密码失败：{e}"));
+    }
     cache_put(account, GetResult::Keychain(password.to_string()));
     Ok(false)
 }

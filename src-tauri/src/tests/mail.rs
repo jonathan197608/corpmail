@@ -35,6 +35,36 @@ fn r41_protocol_relative_remote_images_go_through_proxy() {
 }
 
 #[test]
+fn r42_backslash_url_variants_go_through_proxy() {
+    // R42 P1：URL 标准把 `\` 与 `/` 在 special scheme 下等价看待，
+    // `https:/\host/x`、`\\host\x`、`/\host/x` 在 WebView 中都会规范化成
+    // 直连第三方的绝对 URL，绕过代理 SSRF 校验与隐私开关。R41 只堵了 `//`。
+    for (raw, label) in [
+        (r#"<img src="https:/\tracker.example/p.png">"#, "https 单斜杠+反斜杠"),
+        (r#"<img src="http:/\tracker.example/p.png">"#, "http 单斜杠+反斜杠"),
+        (r#"<img src="\\tracker.example\p.png">"#, "UNC 双反斜杠"),
+        (r#"<img src="/\tracker.example/p.png">"#, "单斜杠+反斜杠"),
+    ] {
+        let out = sanitize_html(raw);
+        assert!(
+            out.contains("/proxy/image?url="),
+            "{label} 须走代理，不得直连：{out}"
+        );
+        assert!(
+            !out.contains("tracker.example\""),
+            "{label} 的 src 不得残留远程主机字面：{out}"
+        );
+    }
+    // CSS url() 与 img src 共用同一真源
+    let css = sanitize_html(r#"<div style="background:url(https:/\tracker.example/b.png)">x</div>"#);
+    assert!(css.contains("/proxy/image?url="), "CSS 反斜杠变体须走代理：{css}");
+    assert!(
+        !css.contains("url(https:") && !css.contains("url(//"),
+        "CSS 不得残留直连远程 URL（代理 URL 里的编码主机名不算）：{css}"
+    );
+}
+
+#[test]
 fn r41_image_mime_of_name_matches_preview_kind() {
     // R41 P2：preview_kind_of 用扩展名判 img、附件 view 端点也必须能用同一
     // 扩展名推断白名单 MIME 内联，否则 octet-stream + pic.png 显示按钮却破图。
@@ -1611,6 +1641,23 @@ fn r37_write_new_at_uses_create_new() {
     );
     assert!(body.contains("sync_all()"), "R39：落盘必须 fsync，避免掉电半截成品：{body}");
     assert!(!body.contains("truncate(true)"), "不得退回 O_TRUNC：{body}");
+}
+
+#[test]
+fn r42_attachment_ingest_fsyncs_before_commit() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/mail/mod.rs"
+    ))
+    .expect("mail/mod.rs 可读");
+    // 定位附件 create_new + write_all(&gz) 块，必须紧随 sync_all。
+    let at = src.find("file.write_all(&gz)").expect("附件写入块存在");
+    let next = src[at..].find("ctx.tx").expect("DB 提交存在");
+    let block = &src[at..at + next];
+    assert!(
+        block.contains("sync_all()"),
+        "R42：附件落盘必须在 DB 提交前 fsync，否则掉电留下元数据在、内容空的附件：{block}"
+    );
 }
 
 /// R37：单文件另存与 EML/MD 导出不得残留 guard→write 竞态软链窗口。

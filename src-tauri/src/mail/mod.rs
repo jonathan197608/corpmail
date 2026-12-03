@@ -276,13 +276,19 @@ pub fn sanitize_html(raw: &str) -> String {
 /// 中会按页面 scheme 解析为直连第三方的绝对 URL，若当普通相对路径放行，
 /// 既暴露阅读指纹，又绕过代理端的 SSRF 校验（url::Url::parse 不接受 `//host`）。
 fn remote_url_for_proxy(v: &str) -> Option<String> {
-    let t = v.trim();
+    // R42 P1：URL 标准中 special scheme（http/https）把 `\` 与 `/` 等价对待，
+    // `https:/\host/x`、`\\host\x`、`/\host/x` 在 WebView 中都会被规范化成
+    // `https://host/x` 直连第三方，绕过代理 SSRF 校验与「禁止远程图」开关。
+    // 只处理 `//` 字面的 R41 修复不完整。先把反斜杠归一为斜杠再判定与编码，
+    // CSS url() 复用同一真源。
+    let trimmed = v.trim();
+    let t = trimmed.replace('\\', "/");
     if t.starts_with("//") {
         return Some(format!("https:{t}"));
     }
     let lower = t.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Some(t.to_string());
+        return Some(t);
     }
     None
 }
@@ -3071,6 +3077,11 @@ fn insert_attachment(
             written.push(dest.clone());
             file.write_all(&gz)
                 .map_err(|err| format!("写入附件文件失败：{err}"))?;
+            // R42 P3：write_all 只交页缓存，DB 事务已提交而 .gz 未落盘时掉电
+            // 会留下「元数据在、内容空」的附件。与 R39 write_new_at 同口径强制
+            // 刷盘；失败仍由调用方的 written 清单统一清理。
+            file.sync_all()
+                .map_err(|err| format!("附件刷盘失败：{err}"))?;
         }
         ctx.tx
             .execute(

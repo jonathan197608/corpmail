@@ -1685,3 +1685,20 @@ fn r41_malformed_encoded_word_keeps_good_prefix() {
     assert_eq!(out, "你好=?GBK?B?!!?=", "坏词不得污染已解码前缀：{out:?}");
     assert!(!out.contains('\u{FFFD}'), "不得出现替换符：{out:?}");
 }
+
+/// R42 P3：坏词夹在跨字节切分的 UTF-8 词组之间时，当前组字节本来就不完整
+/// （"你" + "好"首字节在前半、剩余字节在后半）。R41 的坏词分支用
+/// `decode_payload(...)?` 结算未完成组必然 had_errors → 整头 None →
+/// mailparse 逐词解成 U+FFFD。R42 改为损失性保留：能解就解，不能解就把
+/// 原始字节重建 encoded-word 字面，坏词与后续词都不被否决。
+#[test]
+fn r42_malformed_word_between_split_utf8_words_keeps_header() {
+    let raw = b"=?UTF-8?B?5L2g5Q==?= =?GBK?B?!!?= =?UTF-8?B?pb0=?=".to_vec();
+    let out = decode_adjacent_encoded_words(&raw)
+        .expect("坏词夹在跨字节词组之间也不得否决整头");
+    assert!(out.contains("=?GBK?B?!!?="), "坏词须字面保留：{out:?}");
+    assert!(!out.contains('\u{FFFD}'), "不得回退乱码：{out:?}");
+    // 半截字节组也须原样保留，不能丢内容
+    assert!(out.contains("5L2g5Q=="), "前半字节组须字面保留：{out:?}");
+    assert!(out.contains("pb0="), "后半字节组须字面保留：{out:?}");
+}

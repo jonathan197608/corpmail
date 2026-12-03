@@ -9,6 +9,11 @@ import { dirname, join } from 'node:path';
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..', '..');
 const read = (p) => readFileSync(join(root, p), 'utf8');
+// R42：护栏在源码文本上跑正则，字符串/模板字面量能与真实调用长得一样。
+// 先剥掉字面量再查「真实调用是否存在」（数字/标识符不动），堵住把必需模式
+// 塞进死字符串再 `return hint.length > 0` 的伪造。原文断言仍保留，确保
+// 选择器/主题等字面参数正确。
+const stripLiterals = (s) => s.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, "''");
 
 test('onComplete 必须 await mock 清理，不能动态 import().then() 后同步返回', () => {
     const src = read('e2e/wdio.conf.mjs');
@@ -205,6 +210,15 @@ test('R38 收件状态条空闲阶段节点必须先等挂载再断言，避免 
     }
     assert.doesNotMatch(callback, /return\s+true\s*[,;]?/, '等待条件不得恒真');
     assert.doesNotMatch(callback, /dataset\.running\s*===\s*['"]false['"]/, '不得用 running=false 的 no-op 等待替代 fs-* 节点挂载');
+    // R42 P3：字面量里的 `el?.querySelector('.fs-*')` 不是真实调用。剥掉
+    // 字符串/模板字面量后必须仍有 3 次真实 querySelector 调用，否则可把
+    // 全部形态塞进一个字符串 + `return probe.length > 0` 伪造通过。
+    const calls = stripLiterals(callback);
+    assert.equal(
+        (calls.match(/querySelector\(/g) || []).length >= 3,
+        true,
+        '等待条件必须有 3 次真实 querySelector 调用，不能把形态塞进字符串字面量',
+    );
 });
 
 test('R40/R41 B12 发件人检索须在断言前等筛选结果本身出现，不能读 ui:// 首帧旧 DOM', () => {
@@ -225,6 +239,12 @@ test('R40/R41 B12 发件人检索须在断言前等筛选结果本身出现，�
     assert.match(waitBody, /subjectOf\(/, '等待 callback 须检查目标主题');
     assert.match(waitBody, /length === 1/, 'B12 须等筛选后的行数');
     assert.match(waitBody, /欢迎使用/, 'B12 须等目标邮件主题，避免读到上一页 3 行旧 DOM');
+    // R42 P3：把 `$$('.mail-row')`/`subjectOf`/`length === 1` 全塞进字符串
+    // 再 `return hint.length > 0` 也能过上面的正则。剥掉字面量后必须仍有
+    // 真实的 $$ 与 subjectOf 调用。
+    const calls = stripLiterals(waitBody);
+    assert.match(calls, /\$\$\(\s*['"][^'"]*['"]\s*\)/, 'B12 等待须有真实 $$ 调用，不能塞进字符串');
+    assert.match(calls, /subjectOf\(\s*[^)]+\)/, 'B12 等待须有真实 subjectOf 调用，不能塞进字符串');
 });
 
 test('R40/R41 大图提前落地判据不得绑 draft_id，补发须继承已落地标记', () => {

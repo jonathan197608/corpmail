@@ -1194,8 +1194,20 @@ impl AppState {
                 }
             }
         };
+        // R42 P1：标记写入同样禁止跟随软链——预置同名悬空链会把 "incomplete"
+        // 写到目标目录外。create_new 对任何已存在目录项（含悬空链）fail-closed；
+        // 正常路径上 validate_data_dir 已调用 recover 清掉上次残留的 marker。
         let marker = dest_path.join(MIGRATION_MARKER);
-        std::fs::write(&marker, b"incomplete").map_err(|e| format!("迁移标记写入失败：{e}"))?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker)
+                .map_err(|e| format!("迁移标记写入失败：{e}"))?;
+            f.write_all(b"incomplete")
+                .map_err(|e| format!("迁移标记写入失败：{e}"))?;
+        }
         // 1) 数据库在线快照（VACUUM INTO：WAL 安全的一致性副本，业务不中断）
         emit("snapshot", "正在快照数据库…".into(), 0, None);
         let new_db = dest_path.join("corpmail.db");
@@ -1304,8 +1316,19 @@ impl AppState {
         // recover_incomplete_migration 把**已迁移的库与附件**当半成品删掉；
         // done 哨兵在场时 recover 只清标记、绝不碰数据。写哨兵失败要留痕
         // （此时目录可写已过 probe，失败属罕见环境问题）
+        // R42 P1：终态哨兵同样 O_EXCL 写入，避免悬空软链把路径写出目标目录。
+        // 哨兵占用时保留 incomplete marker，下次 recover 走「只清标记不删数据」，
+        // 不会误删已迁移的库与附件。
         let done_marker = dest_path.join(MIGRATION_DONE_MARKER);
-        if let Err(e) = std::fs::write(&done_marker, dest_path.to_string_lossy().as_bytes()) {
+        let written_done = {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&done_marker)
+                .and_then(|mut f| f.write_all(dest_path.to_string_lossy().as_bytes()))
+        };
+        if let Err(e) = written_done {
             eprintln!(
                 "[state] 迁移成功但终态哨兵写入失败（{}）：{e}",
                 done_marker.display()
@@ -2828,20 +2851,35 @@ fn validate_data_dir(cur: &Path, dest: &str) -> Result<PathBuf, String> {
     // A8：上次进程被强杀留下的半成品，凭本应用自己写的标记安全清理。
     // 必须放在「目标须为空」检查之前，否则用户会被「请选择空目录」卡死在原目录
     recover_incomplete_migration(&dest_path)?;
-    if dest_path.join("corpmail.db").exists() {
+    // R42 P1：exists() 跟随软链——悬空软链 corpmail.db → <外部路径> 会让
+    // 校验通过，随后 VACUUM INTO / std::fs::write 跟随软链写到目标目录外，
+    // 回滚只 unlink 链本身、外部副本永久残留。任何同名目录项（含悬空链、
+    // FIFO）一律拒绝，与全链 symlink_metadata + is_real_dir 口径一致。
+    if std::fs::symlink_metadata(dest_path.join("corpmail.db")).is_ok() {
         return Err("目标目录已存在 corpmail.db，请选择空目录".into());
     }
-    if dest_path.join("attachments").exists() {
+    if std::fs::symlink_metadata(dest_path.join("attachments")).is_ok() {
         return Err("目标目录已存在 attachments 目录，为免与已有文件混同请选择空目录".into());
     }
     let probe = dest_path.join(".corpmail-write-probe");
-    // 上次进程在清理前被杀可能残留探针：先自愈清理，失败不得静默
-    if probe.exists()
+    // 上次进程在清理前被杀可能残留探针：先自愈清理，失败不得静默。
+    // 同样用 symlink_metadata 判占用：悬空链时 exists() 看不到，write 会
+    // 跟随链写到外部；探针本身也用 create_new 防校验→写入窗口被换链。
+    if std::fs::symlink_metadata(&probe).is_ok()
         && let Err(e) = std::fs::remove_file(&probe)
     {
         eprintln!("[state] 残留写入探针清理失败（{}）：{e}", probe.display());
     }
-    std::fs::write(&probe, b"ok").map_err(|e| format!("目标目录不可写：{e}"))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .map_err(|e| format!("目标目录不可写：{e}"))?;
+        f.write_all(b"ok")
+            .map_err(|e| format!("目标目录不可写：{e}"))?;
+    }
     if let Err(e) = std::fs::remove_file(&probe) {
         eprintln!("[state] 写入探针清理失败（{}）：{e}", probe.display());
     }
@@ -2863,6 +2901,15 @@ fn validate_data_dir(cur: &Path, dest: &str) -> Result<PathBuf, String> {
 /// 只读连接读到的是最后一个已提交快照，与持锁读等价（WAL 语义）。
 /// 只读连接不持写锁，故快照期间其他读路径照常返回。
 fn snapshot_db(db: &Path, dest: &Path) -> Result<(), String> {
+    // R42 P1：validate_data_dir 校验与此处 VACUUM 之间有冻结等待窗口，目标
+    // corpmail.db 可被换成悬空软链。VACUUM INTO 紧跟一次 symlink_metadata
+    // 拒链（任何目录项存在即放弃），堵住 TOCTOU——SQLite 会跟随软链写到外部。
+    if std::fs::symlink_metadata(dest).is_ok() {
+        return Err(format!(
+            "数据库快照目标已被占用（可能是符号链接）：{}",
+            dest.display()
+        ));
+    }
     let conn = Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
