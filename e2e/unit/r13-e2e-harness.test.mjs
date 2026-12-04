@@ -9,31 +9,51 @@ import { dirname, join } from 'node:path';
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..', '..');
 const read = (p) => readFileSync(join(root, p), 'utf8');
-// R42：护栏在源码文本上跑正则，字符串/模板字面量能与真实调用长得一样。
-// 先剥掉字面量再查「真实调用是否存在」（数字/标识符不动），堵住把必需模式
-// 塞进死字符串再 `return hint.length > 0` 的伪造。原文断言仍保留，确保
-// 选择器/主题等字面参数正确。
-// R43 P2：注释（含行尾 //）同样能被塞进必需形态——旧实现只剥块注释与整行
-// //，行尾注释原样留存，伪造等待条件 + `return probe > 0` 可假绿。顺序必须
-// 是「先剥字面量 → 再剥注释」，否则字符串里的 `https://` 会被误当注释起点。
-const stripLiterals = (s) => s
-  .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, "''")
-  .replace(/\/\*[\s\S]*?\*\//g, '')
-  .replace(/\/\/[^\n]*/g, '');
+// R44 收敛：源码归一化收敛为两个单一职责函数，取代 R42/R43 逐处打补丁。
+// stripComments —— 形态断言用：先给字面量打掩码（保住字符串里的 `https://`
+// 不被误当注释起点），再剥块注释与行尾 //，最后还原字面量原文，这样
+// `.fs-err` / `.mail-row` 等选择器参数仍可做形态断言。
+// normalizeSource —— 真实调用计数用：在 stripComments 基础上再剥字面量，
+// 堵「必需形态塞进死字符串 + 恒真等待」伪造。两处护栏统一调用，不再各自
+// 内联剥注释（R42 :210/:251 与 R43 stripLiterals 三份逻辑分叉）。
+const LITERAL = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g;
+const stripComments = (s) => {
+    const literals = [];
+    const masked = s.replace(LITERAL, (m) => {
+        literals.push(m);
+        return `\u0000${literals.length - 1}\u0000`;
+    });
+    const cleaned = masked
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    return cleaned.replace(/\u0000(\d+)\u0000/g, (_, i) => literals[Number(i)]);
+};
+const normalizeSource = (s) => stripComments(s).replace(LITERAL, "''");
 
-// R43 P2：纯函数单测，钉死「先剥字面量 → 再剥注释」的顺序。把必需形态塞进
-// 行尾 // 注释再 `return ok > 0` 是真实伪造路径；只剥块注释/整行注释的旧实现
-// 会放行，本用例必须变红。
-test('R43 stripLiterals 必须剥掉行尾注释中的伪调用', () => {
-    const src = [
-        "const ok = true; // $$('.mail-row') subjectOf(x) length === 1",
-        'return ok > 0;',
-    ].join('\n');
-    const clean = stripLiterals(src);
-    assert.match(clean, /const ok = true;/, '注释前的真实代码必须保留');
-    assert.doesNotMatch(clean, /\$\$\(/, '行尾注释里的 $$ 伪调用必须被剥掉');
-    assert.doesNotMatch(clean, /subjectOf\(/, '行尾注释里的 subjectOf 伪调用必须被剥掉');
-    assert.doesNotMatch(clean, /length === 1/, '行尾注释里的伪条件必须被剥掉');
+// 纯函数单测：三种伪造通道（行尾注释 / 块注释 / 死字符串）都不得留下伪调用，
+// 且真实调用与字面参数必须保留。删任一剥离步骤都须变红。
+test('R44 源码归一化：注释与字面量伪造均不得留下伪调用', () => {
+    const cases = [
+        ['行尾注释', "const ok = true; // $$('.mail-row') subjectOf(x) length === 1\nreturn ok > 0;", true],
+        ['块注释', "const ok = true; /* $$('.mail-row') subjectOf(x) */\nreturn ok > 0;", true],
+        ['死字符串', 'const ok = "$$(\'.mail-row\') subjectOf(x)";\nreturn ok.length > 0;', false],
+    ];
+    for (const [label, src, keepLiteralFree] of cases) {
+        const comments = stripComments(src);
+        const calls = normalizeSource(src);
+        assert.match(comments, /const ok =/, `${label}: 注释前的真实代码必须保留`);
+        if (keepLiteralFree) {
+            assert.doesNotMatch(comments, /\$\$\(/, `${label}: 形态断言文本不得含伪调用`);
+            assert.doesNotMatch(comments, /subjectOf\(/, `${label}: 形态断言文本不得含伪调用`);
+            assert.doesNotMatch(comments, /length === 1/, `${label}: 伪条件必须被剥掉`);
+        }
+        assert.doesNotMatch(calls, /\$\$\(/, `${label}: 真实调用文本不得含伪调用`);
+        assert.doesNotMatch(calls, /subjectOf\(/, `${label}: 真实调用文本不得含伪调用`);
+    }
+    // 形态断言仍保留真实调用与字面参数（不能靠全剥字面量蒙混）
+    const real = "const rows = $$('.mail-row'); subjectOf(rows[0]);";
+    assert.match(stripComments(real), /\$\$\('\.mail-row'\)/, '真实调用及字面参数须保留');
+    assert.match(normalizeSource(real), /\$\$\(/, '归一化后真实调用仍存在');
 });
 
 test('onComplete 必须 await mock 清理，不能动态 import().then() 后同步返回', () => {
@@ -204,12 +224,10 @@ test('R38 收件状态条空闲阶段节点必须先等挂载再断言，避免 
     const idleAt = block.indexOf('const idle = await browser.execute');
     assert.ok(idleAt >= 0, 'idle 取样必须存在');
     const before = block.slice(0, assertAt);
-    // R39 P3：先剥注释行——注释里伪造 waitUntil/fs-* 不得满足护栏。
-    // R40/R41：再剥块注释；字符串字面量不参与 DOM 查询匹配，故下面要求带
-    // 接收者 el?.querySelector 形态并显式拒绝字面量伪造。
-    const code = before
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .split('\n').filter((l) => !l.trimStart().startsWith('//')).join('\n');
+    // R44：统一走 stripComments（R39/R40/R41 三处内联剥离已收敛），
+    // 注释里伪造 waitUntil/fs-* 不得满足护栏；字面量不参与 DOM 查询匹配，
+    // 故下面要求带接收者 el?.querySelector 形态并由 normalizeSource 计数。
+    const code = stripComments(before);
     // 用例里有两个 waitUntil：先等 running=false，再等 fs-* 节点挂载。
     // 必须检查**最后那个**（紧邻 idle 断言），否则第一个的 running=false
     // 会让「覆盖三种形态」误判。从 after 反向找 waitUntil。
@@ -234,7 +252,7 @@ test('R38 收件状态条空闲阶段节点必须先等挂载再断言，避免 
     // R42 P3：字面量里的 `el?.querySelector('.fs-*')` 不是真实调用。剥掉
     // 字符串/模板字面量后必须仍有 3 次真实 querySelector 调用，否则可把
     // 全部形态塞进一个字符串 + `return probe.length > 0` 伪造通过。
-    const calls = stripLiterals(callback);
+    const calls = normalizeSource(callback);
     assert.equal(
         (calls.match(/querySelector\(/g) || []).length >= 3,
         true,
@@ -248,9 +266,7 @@ test('R40/R41 B12 发件人检索须在断言前等筛选结果本身出现，�
     assert.ok(start >= 0, 'B12 用例存在');
     const end = src.indexOf("it('B13", start);
     const body = src.slice(start, end > 0 ? end : src.length);
-    const code = body
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .split('\n').filter((l) => !l.trimStart().startsWith('//')).join('\n');
+    const code = stripComments(body);
     const waitAt = code.indexOf('waitUntil(');
     assert.ok(waitAt >= 0, 'B12 须等筛选结果挂载，不能只靠 waitBoot 负向断言');
     const assertAt = code.indexOf('expect(rows.length)');
@@ -263,7 +279,7 @@ test('R40/R41 B12 发件人检索须在断言前等筛选结果本身出现，�
     // R42 P3：把 `$$('.mail-row')`/`subjectOf`/`length === 1` 全塞进字符串
     // 再 `return hint.length > 0` 也能过上面的正则。剥掉字面量后必须仍有
     // 真实的 $$ 与 subjectOf 调用。
-    const calls = stripLiterals(waitBody);
+    const calls = normalizeSource(waitBody);
     assert.match(calls, /\$\$\(\s*['"][^'"]*['"]\s*\)/, 'B12 等待须有真实 $$ 调用，不能塞进字符串');
     assert.match(calls, /subjectOf\(\s*[^)]+\)/, 'B12 等待须有真实 subjectOf 调用，不能塞进字符串');
 });

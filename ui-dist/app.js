@@ -2960,6 +2960,79 @@ document.addEventListener('click', function (ev) {
 })();
 // --- P8 shortcut core END ---
 
+// --- leave guard shared START ---
+// R44 收敛：撰写页/设置页的 leaving 生命周期此前各自散落 5 个事件监听器，
+// R17/R14/R43 反复在两处补同一个失败事件（responseError → afterRequest →
+// sendError）。这里收敛为单一安装器：所有失败出口统一走一个 reset()，
+// 成功出口由 onSaved 回调处理，页面差异只通过 opts 注入。
+function mbxInstallLeaveGuard(opts) {
+    var leaving = false;
+    var bypass = false;
+    function reset() { leaving = false; }
+    function markLeaving() { leaving = true; bypass = true; }
+
+    document.body.addEventListener('htmx:beforeRequest', function (ev) {
+        var d = ev && ev.detail ? ev.detail : {};
+        if (opts.isLeaveRequest(d)) leaving = true;
+    });
+    document.body.addEventListener('htmx:responseError', reset);
+    // htmx 2.0.6 的 g.onerror 只派发 afterRequest + sendError，不派发
+    // responseError；非 2xx（含 status=0 网络错误）必须复位，否则
+    // beforeunload 短路脏判定，刷新/关窗静默丢草稿或配置。
+    document.body.addEventListener('htmx:afterRequest', function (ev) {
+        var d = ev && ev.detail ? ev.detail : {};
+        var xhr = d.xhr;
+        if (xhr && xhr.status >= 200 && xhr.status < 300) {
+            if (opts.onSaved) opts.onSaved(d);
+            return;
+        }
+        reset();
+    });
+    document.body.addEventListener('htmx:sendError', reset);
+    document.addEventListener('invalid', reset, true);
+    if (opts.onSwapReset) {
+        document.body.addEventListener('htmx:afterSwap', function (ev) {
+            var t = ev.detail && ev.detail.target;
+            if (t && t.id === opts.onSwapReset) { reset(); bypass = false; }
+        });
+    }
+
+    // 链接离开 → 页面内模态确认（确认后跳转，避免 beforeunload 二次拦截）
+    document.addEventListener('click', function (ev) {
+        if (bypass) return;
+        var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+        if (!a) return;
+        var href = a.getAttribute('href') || '';
+        if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0 || a.target === '_blank') return;
+        if (!opts.isDirty()) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        var dest = a.href;
+        mbxConfirmLeave(opts.message, function () {
+            markLeaving();
+            window.location.href = dest;
+        });
+    }, true);
+
+    window.addEventListener('beforeunload', function (ev) {
+        if (leaving) return;
+        if (opts.isDirty()) {
+            ev.preventDefault();
+            ev.returnValue = '';
+            return '';
+        }
+    });
+
+    return {
+        isLeaving: function () { return leaving; },
+        isBypass: function () { return bypass; },
+        reset: reset,
+        markLeaving: markLeaving,
+        clearBypass: function () { bypass = false; },
+    };
+}
+// --- leave guard shared END ---
+
 // ---------- 撰写页：离开前未保存确认 ----------
 // --- R17 compose leave core START ---
 // 编辑过但未保存/发送时，点链接离开弹页面内确认模态（Tauri 的 macOS WKWebView
@@ -2973,8 +3046,6 @@ document.addEventListener('click', function (ev) {
     if (!composeForm()) return; // 非撰写页，不启用
 
     var edited = false;
-    var leaving = false;
-    var bypass = false;
     var ready = false;
     // 编辑器挂载后启用编辑标记（DOMContentLoaded 同步构建，稍延迟确保就绪）
     function arm() { ready = true; }
@@ -2996,75 +3067,25 @@ document.addEventListener('click', function (ev) {
     document.body.addEventListener('input', markEdited, true);
     document.body.addEventListener('change', markEdited, true);
 
-    // 保存/自动保存成功 → 已落库，清除未保存标记
-    document.body.addEventListener('htmx:afterRequest', function (ev) {
-        var d = ev.detail || {};
-        var reqPath = String((d.pathInfo && d.pathInfo.requestPath) || d.path || '');
-        var xhr = d.xhr;
-        // 仅显式「存草稿」(/compose/draft) 成功才清除未保存标记；
-        // 静默自动保存(/compose/autosave)不计入——有编辑时离开始终提醒，
-        // 直到用户显式存草稿或发送（否则自动保存会提前把提醒"吃掉"）
-        if (xhr && xhr.status >= 200 && xhr.status < 300 &&
-            reqPath.indexOf('/compose/draft') >= 0) {
-            edited = false;
-        }
-    });
-
-    // R17 P1：与设置页同口径——leaving 只在请求**真正发出**时置位。
-    // 旧实现在 click 阶段置位，但撰写页 configRequest 有两条 preventDefault
-    // 路径（收件人为空/空正文确认框点「返回修改」），请求根本没发、beforeRequest
-    // 未触达，leaving 卡死 → beforeunload 直接放行，未保存正文静默丢失。
-    document.body.addEventListener('htmx:beforeRequest', function (ev) {
-        var d = ev.detail || {};
-        // 按请求路径判定（不依赖 elt 是 form 还是 button：存草稿走 form submit、
-        // 发送走 button hx-post），只有 /compose/send 与 /compose/draft 是
-        // 「已保存意图」；autosave/fetch 等其他请求不得置位。
-        var path = String((d.pathInfo && d.pathInfo.requestPath) || d.path || '');
-        if (path.indexOf('/compose/send') >= 0 || path.indexOf('/compose/draft') >= 0) {
-            leaving = true;
-        }
-    });
-    // 请求发出但失败（网络错误/4xx/5xx）或 HTML5 校验拦截 → 复位，
-    // 让 beforeunload 重新按 isDirty 提醒（设置页 R14 同款）
-    document.body.addEventListener('htmx:responseError', function () { leaving = false; });
-    // R43 P2：htmx 2.0.6 的 g.onerror 只派发 afterRequest + sendError，**不**
-    // 派发 responseError（后者只在 HTTP 错误状态分支）。网络/协议层失败时
-    // leaving 会永远卡 true，beforeunload 短路脏判定 → 未保存正文静默丢失。
-    // afterRequest 覆盖所有失败形态（含 status=0），sendError 兜底事件顺序。
-    document.body.addEventListener('htmx:afterRequest', function (ev) {
-        var d = ev && ev.detail ? ev.detail : {};
-        var xhr = d.xhr;
-        if (xhr && xhr.status >= 200 && xhr.status < 300) return;
-        leaving = false;
-    });
-    document.body.addEventListener('htmx:sendError', function () { leaving = false; });
-    document.addEventListener('invalid', function () { leaving = false; }, true);
-
-    // 链接离开 → 自定义模态确认（确认后跳转，避免二次拦截）
-    document.addEventListener('click', function (ev) {
-        if (bypass) return;
-        var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-        if (!a) return;
-        var href = a.getAttribute('href') || '';
-        if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0 || a.target === '_blank') return;
-        if (!isDirty()) return;
-        ev.preventDefault();
-        ev.stopPropagation();
-        var dest = a.href;
-        mbxConfirmLeave('邮件尚未保存或发送，离开将丢失未保存的内容。\n可先点「存草稿」保存。', function () {
-            leaving = true;
-            bypass = true;
-            window.location.href = dest;
-        });
-    }, true);
-
-    window.addEventListener('beforeunload', function (ev) {
-        if (leaving) return;
-        if (isDirty()) {
-            ev.preventDefault();
-            ev.returnValue = '';
-            return '';
-        }
+    // R44：leaving 生命周期（置位/复位/beforeunload/链接确认）统一交给
+    // mbxInstallLeaveGuard；撰写页只注入自己的请求判定与成功回调。
+    // 仅显式「存草稿」(/compose/draft) 成功才清除未保存标记；静默自动保存
+    // 不计入——有编辑时离开始终提醒，直到用户显式存草稿或发送。
+    function reqPath(d) {
+        return String((d.pathInfo && d.pathInfo.requestPath) || d.path || '');
+    }
+    mbxInstallLeaveGuard({
+        isDirty: isDirty,
+        message: '邮件尚未保存或发送，离开将丢失未保存的内容。\n可先点「存草稿」保存。',
+        // 按请求路径判定（存草稿走 form submit、发送走 button hx-post），
+        // autosave/fetch 等其他请求不得置位。
+        isLeaveRequest: function (d) {
+            var p = reqPath(d);
+            return p.indexOf('/compose/send') >= 0 || p.indexOf('/compose/draft') >= 0;
+        },
+        onSaved: function (d) {
+            if (reqPath(d).indexOf('/compose/draft') >= 0) edited = false;
+        },
     });
 })();
 // --- R17 compose leave core END ---
@@ -3078,14 +3099,14 @@ document.addEventListener('click', function (ev) {
     function paneRoot() { return document.getElementById('settings-pane'); }
     if (!paneRoot()) return; // 非设置页
 
-    var leaving = false;
-    var bypass = false;
+    var guard;
 
     function isDirty() { return !!(window.mbxPaneDirty && window.mbxPaneDirty()); }
 
-    // 切换 tab（span.stab：hx-get 替换 pane）——有未保存修改先确认
+    // 切换 tab（span.stab：hx-get 替换 pane）——有未保存修改先确认。
+    // R44：状态迁移统一走共享 guard 的 markLeaving/clearBypass。
     document.addEventListener('click', function (ev) {
-        if (bypass) return;
+        if (guard.isBypass()) return;
         var tab = ev.target && ev.target.closest ? ev.target.closest('.settings-tabs .stab') : null;
         if (!tab) return;
         if (!isDirty()) return;
@@ -3093,69 +3114,27 @@ document.addEventListener('click', function (ev) {
         ev.stopPropagation();
         if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
         mbxConfirmLeave('设置尚未保存，切换后将丢失未保存的修改。', function () {
-            leaving = true;
-            bypass = true;
+            guard.markLeaving();
             tab.click();
-            setTimeout(function () { bypass = false; }, 0);
+            setTimeout(function () { guard.clearBypass(); }, 0);
         });
     }, true);
 
-    // 离开设置页的链接导航（侧栏 / 返回等）
-    document.addEventListener('click', function (ev) {
-        if (bypass) return;
-        var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-        if (!a) return;
-        var href = a.getAttribute('href') || '';
-        if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0 || a.target === '_blank') return;
-        if (!isDirty()) return;
-        ev.preventDefault();
-        ev.stopPropagation();
-        var dest = a.href;
-        mbxConfirmLeave('设置尚未保存，离开将丢失未保存的修改。', function () {
-            leaving = true;
-            bypass = true;
-            window.location.href = dest;
-        });
-    }, true);
-
-    // 保存意图只在 htmx 请求**真正发出**后成立（R14）：旧实现在 click 阶段
-    // 就置 leaving，HTML5 required 拦截（无请求）或服务器 4xx/5xx（不 swap）
-    // 时 leaving 卡在 true，beforeunload 直接放行，脏表单静默丢失。
+    // R44：保存意图只在 htmx 请求**真正发出**后成立（R14），所有失败出口
+    // 由共享 guard 统一复位。链接导航/刷新/关窗的确认与 beforeunload 均由
+    // mbxInstallLeaveGuard 注册；本页只注入设置页特有的请求判定与 swap 复位。
     // --- R14 settings leaving core START ---
-    document.body.addEventListener('htmx:beforeRequest', function (ev) {
-        var elt = ev.detail && ev.detail.elt;
-        if (elt && elt.closest && elt.closest('button[hx-post*="/save"], button[type="submit"]')) {
-            leaving = true;
-        }
-    });
-    document.body.addEventListener('htmx:responseError', function () { leaving = false; });
-    // R43 P2：与撰写页同口径——网络/协议层失败只派发 afterRequest + sendError，
-    // 不派发 responseError；不复位会让保存失败后刷新静默丢配置修改。
-    document.body.addEventListener('htmx:afterRequest', function (ev) {
-        var d = ev && ev.detail ? ev.detail : {};
-        var xhr = d.xhr;
-        if (xhr && xhr.status >= 200 && xhr.status < 300) return;
-        leaving = false;
-    });
-    document.body.addEventListener('htmx:sendError', function () { leaving = false; });
-    // required 校验失败：invalid 不冒泡，用 capture 捕获
-    document.addEventListener('invalid', function () { leaving = false; }, true);
-
-    // 保存成功 / 切换 tab 后 pane 被替换 → 基线在 afterSettle 重建，这里只复位导航开关
-    document.body.addEventListener('htmx:afterSwap', function (ev) {
-        var t = ev.detail && ev.detail.target;
-        if (t && t.id === 'settings-pane') { leaving = false; bypass = false; }
+    guard = mbxInstallLeaveGuard({
+        isDirty: isDirty,
+        message: '设置尚未保存，离开将丢失未保存的修改。',
+        isLeaveRequest: function (d) {
+            var elt = d.elt;
+            return !!(elt && elt.closest && elt.closest('button[hx-post*="/save"], button[type="submit"]'));
+        },
+        // 成功换入 pane 后基线在 afterSettle 重建，这里复位导航开关
+        onSwapReset: 'settings-pane',
     });
     // --- R14 settings leaving core END ---
-
-    window.addEventListener('beforeunload', function (ev) {
-        if (leaving) return;
-        if (isDirty()) {
-            ev.preventDefault();
-            ev.returnValue = '';
-            return '';
-        }
-    });
 })();
 
 // ---------- 源码页（A3）：行号 + 一键复制 ----------

@@ -18,6 +18,10 @@ def node_test(name):
     return (".", ["node", "--test", f"e2e/unit/{name}"])
 
 
+def node_tests(*names):
+    return (".", ["node", "--test", *[f"e2e/unit/{n}" for n in names]])
+
+
 def rust_test(name):
     return ("src-tauri", [
         os.path.expanduser("~/.cargo/bin/cargo"),
@@ -106,15 +110,39 @@ MUTATIONS = {
 """,
         rust_test("r43_static_guards_for_migration_fences_and_send_error"),
     ),
-    # P2：stripLiterals 不再剥行尾注释 → 注释里的必需形态可伪造等待条件假绿
-    "r43_strip_literals_comment_dropped": (
+    # P2：stripComments 不再剥行尾注释 → 注释里的必需形态可伪造等待条件假绿
+    "r44_strip_comments_dropped": (
         "e2e/unit/r13-e2e-harness.test.mjs",
-        r"""  .replace(/\/\*[\s\S]*?\*\//g, '')
-  .replace(/\/\/[^\n]*/g, '');
+        r"""      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
 """,
-        r"""  .replace(/\/\*[\s\S]*?\*\//g, '');
+        r"""      .replace(/\/\*[\s\S]*?\*\//g, '');
 """,
         node_test("r13-e2e-harness.test.mjs"),
+    ),
+    # R44：scheme 白名单被删 → data:/cid: 等非远程形态被误判为可走代理，
+    # 一致性测试的 4 个负例必须变红（编译通过，不能判 INVALID）。
+    "r44_scheme_whitelist_dropped": (
+        "src-tauri/src/mail/mod.rs",
+        r"""    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(parsed)
+""",
+        r"""    Some(parsed)
+""",
+        rust_test("r43_control_chars_in_url_variants_go_through_proxy"),
+    ),
+    # R44：共享 guard 不再监听 sendError → 网络错误（无 responseError）时
+    # leaving 卡死，撰写页与设置页的行为测试都必须变红。
+    "r44_leave_send_error_dropped": (
+        "ui-dist/app.js",
+        r"""    document.body.addEventListener('htmx:sendError', reset);
+    document.addEventListener('invalid', reset, true);
+""",
+        r"""    document.addEventListener('invalid', reset, true);
+""",
+        node_tests("r17-compose-leave.test.mjs", "r14-settings-state.test.mjs"),
     ),
 }
 

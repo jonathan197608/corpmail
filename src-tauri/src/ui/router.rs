@@ -2163,7 +2163,10 @@ fn proxy_image(state: &AppState, req: &Req) -> Resp {
     let Some(raw) = req.query_param("url") else {
         return proxy_error(400, "缺少 url");
     };
-    let Ok(parsed) = url::Url::parse(&raw) else {
+    // R43 收敛：与正文改写层共用唯一规范化真源，避免两端口径分叉
+    // （改写层剥 tab/LF/CR + 反斜杠归一 + 协议相对绝对化，代理层此前
+    // 只用 Url::parse(&raw) 且拿未规范化的 raw 建连）。
+    let Some(parsed) = mail::canonical_remote_url(&raw) else {
         return proxy_error(400, "URL 无效");
     };
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -2181,7 +2184,9 @@ fn proxy_image(state: &AppState, req: &Req) -> Resp {
         .redirects(0)
         .resolver(move |_: &str| Ok(addrs.clone()))
         .build();
-    let resp = match agent.get(&raw).set("Accept", "image/*").call() {
+    // 用规范化后的 URL 建连：与 resolve_public_addrs 校验的 parsed 同源，
+    // IDNA host / 大小写 / 多余斜杠等由标准库统一处理。
+    let resp = match agent.get(parsed.as_str()).set("Accept", "image/*").call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, _)) => return proxy_error(502, &format!("上游返回 {code}")),
         Err(_) => return proxy_error(502, "图片拉取失败"),

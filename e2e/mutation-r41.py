@@ -52,11 +52,12 @@ MUTATIONS = {
     # P2：协议相对 URL 不再规范化为 https → 直连第三方、绕过代理 SSRF 校验
     "r41_protocol_relative_url_passthrough": (
         "src-tauri/src/mail/mod.rs",
-        """    if t.starts_with("//") {
-        return Some(format!("https:{t}"));
-    }
+        # R44 收敛：协议相对绝对化移到 canonical_remote_url 的 absolute 构造，
+        # 旧函数体锚点已不存在；变异改为「不再绝对化」，同一行为测试须 KILL。
+        """    let absolute = if t.starts_with("//") { format!("https:{t}") } else { t };
 """,
-        "",
+        """    let absolute = t;
+""",
         rust_test("r41_protocol_relative_remote_images_go_through_proxy"),
     ),
     # P2：view 端点不按扩展名推断 MIME → octet-stream + pic.png 破图

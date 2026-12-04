@@ -2774,6 +2774,13 @@ fn r43_control_chars_in_url_variants_go_through_proxy() {
         ("entity-tab-scheme", "htt&#9;ps://tracker.example/p.png"),
         ("lf-slashes", "/\n/tracker.example/p.png"),
         ("tab-slashes", "/\t/tracker.example/p.png"),
+        ("uppercase-scheme", "HTTPS://TRACKER.EXAMPLE/p.png"),
+        ("extra-slashes", "https:///tracker.example/p.png"),
+        ("backslash-mix", "https:\\tracker.example\\p.png"),
+        ("protocol-relative", "//tracker.example/p.png"),
+        ("userinfo", "https://user@tracker.example/p.png"),
+        ("idna", "https://例子.测试/p.png"),
+        ("ipv6", "https://[::1]/p.png"),
     ];
     for (label, raw) in cases {
         let html = format!(r#"<img src="{raw}">"#);
@@ -2792,4 +2799,51 @@ fn r43_control_chars_in_url_variants_go_through_proxy() {
         r#"<div style="background:url('htt&#10;ps://tracker.example/b.png')">x</div>"#,
     );
     assert!(css.contains("/proxy/image?url="), "CSS 控制字符变体须走代理：{css}");
+
+    // 负例：非远程形态不得被规范化函数误判（否则相对路径/内联图会被改写破图）
+    for raw in ["data:image/png;base64,AA", "cid:inline1", "/local/x.png", "javascript:alert(1)"] {
+        assert!(
+            canonical_remote_url(raw).is_none(),
+            "非远程形态不得规范化为代理 URL：{raw}"
+        );
+    }
+}
+
+/// R43 收敛：改写层输出与代理层解析必须同源同口径。
+/// 旧实现两处各自解析（改写层手写前缀、代理层 Url::parse(&raw) 且拿 raw 建连），
+/// 同一变体在两端可能得到不同结果；共享 canonical_remote_url 后必须完全一致。
+#[test]
+fn r43_canonical_url_shared_by_rewriter_and_proxy() {
+    fn proxy_param(html: &str) -> String {
+        let out = sanitize_html(html);
+        let at = out.find("/proxy/image?url=").unwrap_or_else(|| panic!("须改写为代理：{out}"));
+        let start = at + "/proxy/image?url=".len();
+        let end = out[start..].find('"').map(|i| start + i).unwrap_or(out.len());
+        let enc = out[start..end].replace("&amp;", "&");
+        // enc 是「url=」之后的裸百分号串（无 '='），form_urlencoded 把它
+        // 解析为 key，value 为空；必须取 key 才是原始 URL。
+        url::form_urlencoded::parse(enc.as_bytes())
+            .next()
+            .map(|(k, _)| k.into_owned())
+            .expect("url 参数存在")
+    }
+
+    for raw in [
+        "htt\nps://tracker.example/p.png",
+        "https:/\\tracker.example/p.png",
+        "/\\tracker.example/p.png",
+        "//tracker.example/p.png",
+        "HTTPS://TRACKER.EXAMPLE/p.png",
+        "https:///tracker.example/p.png",
+        "https://user@tracker.example/p.png",
+        "https://例子.测试/p.png",
+    ] {
+        let rewritten = proxy_param(&format!(r#"<img src="{raw}">"#));
+        let from_proxy = canonical_remote_url(&rewritten).unwrap_or_else(|| panic!("代理层须能解析改写层输出：{rewritten}"));
+        let direct = canonical_remote_url(raw).unwrap_or_else(|| panic!("原始变体须可规范化：{raw}"));
+        assert_eq!(from_proxy.as_str(), direct.as_str(), "两端规范化必须一致：{raw}");
+    }
+    // IDNA host 由标准库转 punycode，代理层不再拿中文 host 直接建连
+    let idna = canonical_remote_url("https://例子.测试/p.png").unwrap();
+    assert_eq!(idna.as_str(), "https://xn--fsqu00a.xn--0zwm56d/p.png");
 }

@@ -15,12 +15,20 @@ const APP = readFileSync(
 );
 const START = '// --- R17 compose leave core START ---';
 const END = '// --- R17 compose leave core END ---';
+// R44：leaving 生命周期已收敛到共享安装器，vm 必须加载真实共享函数，
+// 不能只跑 core（否则共享逻辑改动不会被测试发现）。
+const SHARED_START = '// --- leave guard shared START ---';
+const SHARED_END = '// --- leave guard shared END ---';
 
 function harness() {
   const start = APP.indexOf(START);
   const end = APP.indexOf(END);
   assert.ok(start >= 0 && end > start, 'app.js 必须带 R17 compose leave core 锚点');
   const core = APP.slice(start, end);
+  const sharedStart = APP.indexOf(SHARED_START);
+  const sharedEnd = APP.indexOf(SHARED_END);
+  assert.ok(sharedStart >= 0 && sharedEnd > sharedStart, 'app.js 必须带 leave guard shared 锚点');
+  const shared = APP.slice(sharedStart, sharedEnd);
 
   const listeners = { document: {}, body: {}, window: {} };
   function add(store, type, fn) {
@@ -53,6 +61,7 @@ function harness() {
     Event: function () {},
   };
   vm.createContext(ctx);
+  vm.runInContext(shared, ctx);
   vm.runInContext(core, ctx);
 
   return {

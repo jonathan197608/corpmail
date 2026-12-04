@@ -271,31 +271,35 @@ pub fn sanitize_html(raw: &str) -> String {
     SANITIZER.clean(raw).to_string()
 }
 
-/// 可走本机代理的远程 URL（用于图片代理改写）。
-/// R41：协议相对 URL `//host/path` 必须按 https 绝对化后再编码——它在 WebView
-/// 中会按页面 scheme 解析为直连第三方的绝对 URL，若当普通相对路径放行，
-/// 既暴露阅读指纹，又绕过代理端的 SSRF 校验（url::Url::parse 不接受 `//host`）。
-fn remote_url_for_proxy(v: &str) -> Option<String> {
-    // R42 P1：URL 标准中 special scheme（http/https）把 `\` 与 `/` 等价对待，
-    // `https:/\host/x`、`\\host\x`、`/\host/x` 在 WebView 中都会被规范化成
-    // `https://host/x` 直连第三方，绕过代理 SSRF 校验与「禁止远程图」开关。
-    // 只处理 `//` 字面的 R41 修复不完整。先把反斜杠归一为斜杠再判定与编码，
-    // CSS url() 复用同一真源。
-    // R43 P1：WHATWG URL 解析还会忽略 ASCII tab/LF/CR（U+0009/000A/000D），
-    // 氨净化器据此把 `htt\nps://host`、`/\n/host` 当合法远程 URL 放行，
-    // WebView 加载时规范化成直连——代理判定必须同口径剥除这些字符，
-    // 否则 `starts_with("https://")` / `starts_with("//")` 都不成立而漏过。
+/// 远程图片 URL 的**唯一规范化真源**：正文改写层与代理层共用。
+///
+/// 收敛背景（R43）：R41 补 `//host`、R42 补 `https:/\host`、R43 补
+/// `htt\nps://host`，三轮都是在追齐 WebView/氨净化器的 WHATWG 解析口径。
+/// 根因是改写层手写前缀判定、代理层另用 `Url::parse` 各自解析一份，
+/// 两端口径分叉。这里把「剥控制字符 → 反斜杠归一 → 协议相对绝对化 →
+/// 标准库解析 → scheme 白名单」收敛成单一函数，返回 `Url` 对象：
+/// 改写层取 `to_string()` 编码进 `/proxy/image?url=`，代理层取 `as_str()`
+/// 建连（不再用未规范化的原始 query 值）。
+///
+/// WHATWG 依据：`url` 2.5.8 解析时忽略 ASCII tab/LF/CR；special scheme
+/// 把 `\` 与 `/` 等价；`//host` 无 scheme 需按页面 scheme 绝对化，这里
+/// 固定取 https（邮件正文详情页走 https 协议相对，取 http 会与 WebView
+/// 实际直连目标不一致）。scheme 白名单在此一次性判定，代理层不再重复。
+pub fn canonical_remote_url(v: &str) -> Option<url::Url> {
     let compact: String = v.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
     let trimmed = compact.trim();
     let t = trimmed.replace('\\', "/");
-    if t.starts_with("//") {
-        return Some(format!("https:{t}"));
+    let absolute = if t.starts_with("//") { format!("https:{t}") } else { t };
+    let parsed = url::Url::parse(&absolute).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
     }
-    let lower = t.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Some(t);
-    }
-    None
+    Some(parsed)
+}
+
+/// 可走本机代理的远程 URL（正文改写层入口，img src 与 CSS url() 共用）。
+fn remote_url_for_proxy(v: &str) -> Option<String> {
+    canonical_remote_url(v).map(|u| u.to_string())
 }
 
 /// CSS `url(...)` 远程资源改写（审计 L3）：
