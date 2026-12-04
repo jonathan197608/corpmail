@@ -11,7 +11,8 @@
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6">
+  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+  IgnorableNamespaces="uap uap10 rescap desktop6">
 
   <!-- 版本四段制，末段固定 0（商店规则）；随应用 CARGO_PKG_VERSION 同步 -->
   <Identity
@@ -29,11 +30,10 @@
          两渠道共用 %APPDATA%\com.corpmail.desktop，数据互通可迁移 -->
     <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
     <desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>
-    <!-- 允许在不重写包声明的情况下于 Properties 内使用 desktop6 扩展 -->
+    <!-- 运行时完整性检查：Enforcement 是 uap10:Content 的属性，不能写成子元素；
+         MinVersion 17763 < 19041，uap10 已列入 IgnorableNamespaces，老系统忽略此元素 -->
     <uap10:PackageIntegrity>
-      <uap10:Content>
-        <uap10:Enforcement>on</uap10:Enforcement>
-      </uap10:Content>
+      <uap10:Content Enforcement="on"/>
     </uap10:PackageIntegrity>
   </Properties>
 
