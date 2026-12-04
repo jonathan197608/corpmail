@@ -281,7 +281,12 @@ fn remote_url_for_proxy(v: &str) -> Option<String> {
     // `https://host/x` 直连第三方，绕过代理 SSRF 校验与「禁止远程图」开关。
     // 只处理 `//` 字面的 R41 修复不完整。先把反斜杠归一为斜杠再判定与编码，
     // CSS url() 复用同一真源。
-    let trimmed = v.trim();
+    // R43 P1：WHATWG URL 解析还会忽略 ASCII tab/LF/CR（U+0009/000A/000D），
+    // 氨净化器据此把 `htt\nps://host`、`/\n/host` 当合法远程 URL 放行，
+    // WebView 加载时规范化成直连——代理判定必须同口径剥除这些字符，
+    // 否则 `starts_with("https://")` / `starts_with("//")` 都不成立而漏过。
+    let compact: String = v.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    let trimmed = compact.trim();
     let t = trimmed.replace('\\', "/");
     if t.starts_with("//") {
         return Some(format!("https:{t}"));

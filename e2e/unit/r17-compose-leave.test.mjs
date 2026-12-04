@@ -78,6 +78,11 @@ function harness() {
       });
     },
     responseError() { fire(listeners.body, 'htmx:responseError', {}); },
+    // R43：htmx g.onerror 只派发 afterRequest + sendError，无 responseError
+    afterRequest(status) {
+      fire(listeners.body, 'htmx:afterRequest', { xhr: { status } });
+    },
+    sendError() { fire(listeners.body, 'htmx:sendError', {}); },
     invalid() { fire(listeners.document, 'invalid', {}); },
     // 返回 beforeunload 是否弹确认（ev.preventDefault 被调用）
     unloadBlocks() {
@@ -110,6 +115,27 @@ test('R17 请求失败/校验拦截复位 leaving，beforeunload 恢复提醒', 
   h.beforeRequest('/compose/send');
   h.invalid();
   assert.equal(h.unloadBlocks(), true, 'HTML5 校验拦截须复位');
+});
+
+test('R43 网络错误（无 responseError）后 leaving 必须复位，不能静默丢草稿', () => {
+  // htmx 2.0.6 的 g.onerror 只派发 afterRequest(status=0) + sendError，
+  // 不派发 responseError。旧实现只监听 responseError → leaving 卡死 →
+  // beforeunload 短路脏判定 → 刷新/关窗静默丢未保存正文。
+  const h = harness();
+  h.edit();
+  h.beforeRequest('/compose/draft');
+  assert.equal(h.unloadBlocks(), false, '请求发出后放行');
+  h.afterRequest(0);
+  h.sendError();
+  assert.equal(h.unloadBlocks(), true, '网络错误后须恢复提醒（旧实现在此失败）');
+  // 5xx 响应同样覆盖（responseError 之外的兜底）
+  h.beforeRequest('/compose/send');
+  h.afterRequest(503);
+  assert.equal(h.unloadBlocks(), true, '5xx 后须恢复提醒');
+  // 成功响应不得误复位：存草稿 2xx 后 leaving 保持，避免二次弹确认
+  h.beforeRequest('/compose/draft');
+  h.afterRequest(200);
+  assert.equal(h.unloadBlocks(), false, '成功响应保持 leaving');
 });
 
 test('R17 autosave 请求不得置 leaving', () => {

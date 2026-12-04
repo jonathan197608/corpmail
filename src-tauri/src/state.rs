@@ -707,9 +707,16 @@ impl AppState {
         // 避免「配置 mysteriously 空了」的困惑；指针本身已由启动链一次加载带回。
         // D6 横幅只认「本次确实自愈」：历史 broken-* 备份会长期保留，
         // 用文件存在与否判断会让健康配置每次启动都误报损坏。
+        // R43 P2：横幅只认「本次确实自愈」（recovered_from_broken），不得额外
+        // 要求 data_dir 指针恢复成功。旧实现把两者绑在一起：配置损坏恰逢
+        // data_dir 行也坏、或目标外置盘未插入时 recovered 为空 → 横幅消失，
+        // 用户静默回退到迁移前旧库却毫不知情，期间收发写入即将被丢弃的库。
+        // 指针恢复/未恢复分别给明确文案，后者必须提示当前用的是默认目录。
         let recovered_dir_note = if recovered_from_broken {
-            conf_map.get(keys::DATA_DIR).map(|_| {
+            Some(if conf_map.contains_key(keys::DATA_DIR) {
                 "配置文件损坏，原文已备份到应用数据目录；数据目录指针已从备份恢复，请检查其余设置。".to_string()
+            } else {
+                "配置文件损坏，原文已备份到应用数据目录；但数据目录指针未能恢复，当前使用默认目录。若你曾迁移过数据，请核对原数据目录后再继续，以免写入错误的库。".to_string()
             })
         } else {
             None
@@ -2250,8 +2257,21 @@ impl AppState {
             return;
         }
         let dir = self.data_dir();
-        let Ok(conn) = crate::db::open(&dir.join("corpmail.db")) else {
-            return;
+        let conn = match crate::db::open(&dir.join("corpmail.db")) {
+            Ok(conn) => conn,
+            // R43 P2：启动期 db::open 偶发失败（外置盘未就绪/瞬时 BUSY/权限
+            // 抖动）旧实现静默 return，本会话所有 queued 邮件停在队列永不
+            // 派发，stderr/startup.log 无任何记录，用户只能盲目重启。
+            // 与同文件 recover_interrupted_sends 的错误路径同口径留痕，并
+            // 在页面横幅明示，诊断有入口。
+            Err(err) => {
+                eprintln!("[send] 发送队列未能启动：打开数据库失败（{}）：{err}", dir.display());
+                self.push_startup_notice(format!(
+                    "发送队列未能启动：数据库「{}」暂时无法打开（{err}）。待发邮件会留在队列中，请检查磁盘/权限后重启应用。",
+                    dir.display()
+                ));
+                return;
+            }
         };
         let config_arc = std::sync::Arc::clone(&self.config);
         // 附件根目录：worker 线程独立取路径（不持 AppState；附件随信发送时读盘解压）

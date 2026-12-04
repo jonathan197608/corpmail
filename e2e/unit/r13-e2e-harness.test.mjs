@@ -13,7 +13,28 @@ const read = (p) => readFileSync(join(root, p), 'utf8');
 // 先剥掉字面量再查「真实调用是否存在」（数字/标识符不动），堵住把必需模式
 // 塞进死字符串再 `return hint.length > 0` 的伪造。原文断言仍保留，确保
 // 选择器/主题等字面参数正确。
-const stripLiterals = (s) => s.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, "''");
+// R43 P2：注释（含行尾 //）同样能被塞进必需形态——旧实现只剥块注释与整行
+// //，行尾注释原样留存，伪造等待条件 + `return probe > 0` 可假绿。顺序必须
+// 是「先剥字面量 → 再剥注释」，否则字符串里的 `https://` 会被误当注释起点。
+const stripLiterals = (s) => s
+  .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, "''")
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+  .replace(/\/\/[^\n]*/g, '');
+
+// R43 P2：纯函数单测，钉死「先剥字面量 → 再剥注释」的顺序。把必需形态塞进
+// 行尾 // 注释再 `return ok > 0` 是真实伪造路径；只剥块注释/整行注释的旧实现
+// 会放行，本用例必须变红。
+test('R43 stripLiterals 必须剥掉行尾注释中的伪调用', () => {
+    const src = [
+        "const ok = true; // $$('.mail-row') subjectOf(x) length === 1",
+        'return ok > 0;',
+    ].join('\n');
+    const clean = stripLiterals(src);
+    assert.match(clean, /const ok = true;/, '注释前的真实代码必须保留');
+    assert.doesNotMatch(clean, /\$\$\(/, '行尾注释里的 $$ 伪调用必须被剥掉');
+    assert.doesNotMatch(clean, /subjectOf\(/, '行尾注释里的 subjectOf 伪调用必须被剥掉');
+    assert.doesNotMatch(clean, /length === 1/, '行尾注释里的伪条件必须被剥掉');
+});
 
 test('onComplete 必须 await mock 清理，不能动态 import().then() 后同步返回', () => {
     const src = read('e2e/wdio.conf.mjs');

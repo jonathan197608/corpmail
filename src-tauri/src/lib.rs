@@ -825,6 +825,13 @@ fn spawn_clean_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
                     first = false;
                 }
                 let state = handle.state::<state::AppState>();
+                // R43 P1：与 HTTP 路由 R24 D4 同口径——**先登记副作用，再判冻结**。
+                // 旧实现只在轮首判一次 pending：清理事务 + 孤儿扫描可持续数秒，
+                // 期间用户从设置页触发迁移，迁移的两道 fence（HTTP / SMTP）都
+                // 看不到这个写者，快照取到清理前的库；清理随后提交到旧库，
+                // 重启后已永久删除的邮件复活、detached 回退，无任何提示。
+                // 登记后迁移会等计数归零才快照，快照必然包含清理结果。
+                let side_effect = state.enter_side_effect(true);
                 // 复查四 P2-1：冻结期跳过的清理不能等满下一个 24h，解冻后立刻补一轮
                 let thaw_pending = if state.migration_pending() {
                     let why = match state.migration_phase() {
@@ -839,6 +846,9 @@ fn spawn_clean_scheduler<R: tauri::Runtime>(handle: tauri::AppHandle<R>) {
                     }
                     false
                 };
+                // guard 只覆盖本轮清理本身，必须在下面的 24h/30s 等待之前退场，
+                // 否则迁移等 side_effect 归零会一直耗到超时而放弃。
+                drop(side_effect);
                 // 冻结期/刚解冻时用 30s 分片轮询，正常态仍维持 24h 周期
                 let period = if thaw_pending {
                     std::time::Duration::from_secs(30)

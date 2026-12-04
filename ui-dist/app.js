@@ -3027,6 +3027,17 @@ document.addEventListener('click', function (ev) {
     // 请求发出但失败（网络错误/4xx/5xx）或 HTML5 校验拦截 → 复位，
     // 让 beforeunload 重新按 isDirty 提醒（设置页 R14 同款）
     document.body.addEventListener('htmx:responseError', function () { leaving = false; });
+    // R43 P2：htmx 2.0.6 的 g.onerror 只派发 afterRequest + sendError，**不**
+    // 派发 responseError（后者只在 HTTP 错误状态分支）。网络/协议层失败时
+    // leaving 会永远卡 true，beforeunload 短路脏判定 → 未保存正文静默丢失。
+    // afterRequest 覆盖所有失败形态（含 status=0），sendError 兜底事件顺序。
+    document.body.addEventListener('htmx:afterRequest', function (ev) {
+        var d = ev && ev.detail ? ev.detail : {};
+        var xhr = d.xhr;
+        if (xhr && xhr.status >= 200 && xhr.status < 300) return;
+        leaving = false;
+    });
+    document.body.addEventListener('htmx:sendError', function () { leaving = false; });
     document.addEventListener('invalid', function () { leaving = false; }, true);
 
     // 链接离开 → 自定义模态确认（确认后跳转，避免二次拦截）
@@ -3118,6 +3129,15 @@ document.addEventListener('click', function (ev) {
         }
     });
     document.body.addEventListener('htmx:responseError', function () { leaving = false; });
+    // R43 P2：与撰写页同口径——网络/协议层失败只派发 afterRequest + sendError，
+    // 不派发 responseError；不复位会让保存失败后刷新静默丢配置修改。
+    document.body.addEventListener('htmx:afterRequest', function (ev) {
+        var d = ev && ev.detail ? ev.detail : {};
+        var xhr = d.xhr;
+        if (xhr && xhr.status >= 200 && xhr.status < 300) return;
+        leaving = false;
+    });
+    document.body.addEventListener('htmx:sendError', function () { leaving = false; });
     // required 校验失败：invalid 不冒泡，用 capture 捕获
     document.addEventListener('invalid', function () { leaving = false; }, true);
 

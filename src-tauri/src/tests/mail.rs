@@ -2762,3 +2762,34 @@ fn r40_windows_perm_inherit_guard() {
         "chmod 失败不得静默吞掉，否则覆盖写会放宽隐私文件权限：{body}"
     );
 }
+
+#[test]
+fn r43_control_chars_in_url_variants_go_through_proxy() {
+    // R43：WHATWG URL 解析忽略 ASCII tab/LF/CR，氨净化器据此放行
+    // `htt\nps://`、`/\n/host` 等变体；代理判定必须同样剥除，否则
+    // WebView 直连第三方、绕过代理 SSRF 校验与隐私开关。
+    let cases = [
+        ("lf-scheme", "htt\nps://tracker.example/p.png"),
+        ("cr-scheme", "htt\rps://tracker.example/p.png"),
+        ("entity-tab-scheme", "htt&#9;ps://tracker.example/p.png"),
+        ("lf-slashes", "/\n/tracker.example/p.png"),
+        ("tab-slashes", "/\t/tracker.example/p.png"),
+    ];
+    for (label, raw) in cases {
+        let html = format!(r#"<img src="{raw}">"#);
+        let out = sanitize_html(&html);
+        assert!(
+            out.contains("/proxy/image?url="),
+            "{label} 须走代理，不得直连：{out}"
+        );
+        assert!(
+            !out.contains("tracker.example") || out.contains("tracker.example%2Fp.png"),
+            "{label} 代理 URL 里编码主机名不算直连：{out}"
+        );
+    }
+    // CSS url() 与 img src 共用同一真源
+    let css = sanitize_html(
+        r#"<div style="background:url('htt&#10;ps://tracker.example/b.png')">x</div>"#,
+    );
+    assert!(css.contains("/proxy/image?url="), "CSS 控制字符变体须走代理：{css}");
+}

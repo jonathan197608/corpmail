@@ -3544,3 +3544,99 @@ fn r42_migration_target_rejects_symlinks_with_symlink_metadata() {
         "VACUUM INTO 前必须再查 symlink_metadata 堵 TOCTOU：{snap}"
     );
 }
+
+#[test]
+fn r43_d6_notice_shows_when_dir_pointer_unrecoverable() {
+    // R43 P2：配置损坏自愈但 data_dir 指针恢复失败时，旧实现凭
+    // `conf_map.get(DATA_DIR).is_some()` 吞掉 D6 横幅——恰在「静默回退到
+    // 迁移前旧库」的最危险场景失去唯一解释通道。构造损坏配置 + 不存在的
+    // 原目录，断言横幅出现且文案明示当前用默认目录。
+    let dir = std::env::temp_dir().join(format!(
+        "corpmail-r43-d6-{}-{}",
+        std::process::id(),
+        now_epoch()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 损坏 TOML：data_dir 行也截断，无法从备份恢复指针
+    std::fs::write(
+        dir.join("corpmail.toml"),
+        "[account]\ndata_dir_override = 'C:\\missing\nsmtp_port = )\n",
+    )
+    .unwrap();
+    let state = AppState::open(&dir);
+    let notice = state.startup_notice();
+    assert!(notice.is_some(), "本次确实自愈必须出横幅，不得静默回退");
+    let text = notice.unwrap();
+    assert!(
+        text.contains("配置文件损坏") && text.contains("默认目录"),
+        "指针未恢复须明示当前用默认目录，避免用户误以为仍在原库：{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r43_static_guards_for_migration_fences_and_send_error() {
+    // R43：一次性静态护栏钉死三处后端修复的源码形态，防止后续重构悄悄回退。
+    // 运行时读源码（不用 include_str!），与变异脚本一致，避免陈旧缓存假绿。
+    let lib = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/lib.rs"
+    ))
+    .expect("lib.rs 可读");
+    let clean = lib
+        .split("worker_round(\"clean\"")
+        .nth(1)
+        .expect("clean worker 存在")
+        .split("worker_round(\"sched\"")
+        .next()
+        .expect("clean worker 段闭合");
+    assert!(
+        clean.contains("enter_side_effect(true)"),
+        "定时清理须登记副作用计数，纳入迁移 fence"
+    );
+    let reg_at = clean.find("enter_side_effect(true)").unwrap();
+    let check_at = clean.find("migration_pending()").unwrap_or(usize::MAX);
+    let drop_at = clean.find("drop(side_effect)").unwrap_or(usize::MAX);
+    assert!(
+        reg_at < check_at,
+        "必须先登记副作用再判冻结（R24 D4 口径），否则仍有 check-then-act 窗口"
+    );
+    let wait_at = clean.find("let period =").unwrap_or(usize::MAX);
+    assert!(
+        drop_at < wait_at,
+        "guard 必须在 24h 等待前 drop，否则迁移等计数归零必然超时"
+    );
+
+    let st = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/state.rs"
+    ))
+    .expect("state.rs 可读");
+    let banner = st
+        .split("let recovered_dir_note =")
+        .nth(1)
+        .expect("D6 横幅分支存在")
+        .split("// 冷启动 setup 期间置位")
+        .next()
+        .expect("横幅分支闭合");
+    assert!(
+        banner.contains("Some(if conf_map.contains_key(keys::DATA_DIR)"),
+        "横幅只认本次自愈：recovered_from_broken 为真即出，不再要求指针恢复"
+    );
+    assert!(
+        banner.contains("当前使用默认目录"),
+        "指针未恢复须明示默认目录"
+    );
+    let worker = st
+        .split("pub fn start_send_worker(")
+        .nth(1)
+        .expect("send worker 存在")
+        .split("pub fn enqueue_send(")
+        .next()
+        .expect("函数体闭合");
+    assert!(
+        worker.contains("push_startup_notice") && worker.contains("eprintln!"),
+        "发送队列装配失败须同时写 stderr 与页面横幅，不得静默 return"
+    );
+}
