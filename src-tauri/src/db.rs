@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// 每个数据库路径每进程只做一次 quick_check（审计 R24 独立复审 P2）。
-/// `notify::on_fetch_finished` 每轮收件都会 `db::open`，若每次全库扫描，
-/// 数万封的大库会被拖慢；失败路径不入集合，下一轮仍会重试并清标记。
+/// 检查已移到后台线程（`spawn_quick_check`），此集合只由该线程访问：成功才入集合，
+/// 失败不入集合——下次进程启动仍会重试并在恢复时清掉损坏标记。
 static QUICK_CHECKED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
 
 /// 打开（不存在则创建）数据库并完成 PRAGMA 与 schema 初始化。
@@ -43,39 +43,63 @@ pub fn open(db_path: &Path) -> rusqlite::Result<Connection> {
     if crate::state::in_bootstrap_freeze() {
         crate::startup_stage("bootstrap: db schema ready");
     }
-    // R24 D3：页级完整性检查。quick_check 只查页结构、不校验索引一致性，
-    // 代价与库大小线性相关但远低于完整 check；失败不阻断启动（外置盘暂时
-    // 不可达/超大库误判时仍能进应用），改为落标记供 UI 提示「数据库可能损坏」。
-    // 独立复审 P2：只在该路径首次 open 时检查，避免每轮收件的 db::open 全库扫描。
-    quick_check_once(db_path, &conn);
-    if crate::state::in_bootstrap_freeze() {
-        crate::startup_stage("bootstrap: db quick_check done");
-    }
+    // R24 D3 + 首启性能：quick_check 代价与库大小线性相关（实测 5 万封库约 49s），
+    // 已从开库关键路径移出，改由 spawn_quick_check 在后台用独立连接跑一次。
+    // 开库只做 PRAGMA 与结构迁移，不再全库扫描；后台失败仍写标记供 UI 提示。
     Ok(conn)
 }
 
-fn quick_check_once(db_path: &Path, conn: &Connection) {
+/// 后台跑一次 `PRAGMA quick_check`，不阻塞启动与界面。
+///
+/// 用独立可读写连接（非只读）：FTS5 外部内容表的 quick_check 内部要写临时表，
+/// 只读连接会报 `unable to validate the inverted index ... attempt to write a
+/// readonly database`（实测）。WAL 下独立连接与主库读写不互阻，且检查期间不持
+/// 主连接。失败不 panic、不阻断任何功能（外置盘暂时不可达仍能进应用），只写
+/// `corpmail.db.check-failed` 并回调上层追加启动横幅；成功则清旧标记。
+pub fn spawn_quick_check(
+    db_path: PathBuf,
+    on_failure: impl FnOnce(String) + Send + 'static,
+) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("corpmail-quick-check".into())
+        .spawn(move || {
+            let failed = quick_check_background(&db_path).err();
+            crate::startup_stage("bootstrap: db quick_check done");
+            if let Some(err) = failed {
+                on_failure(err);
+            }
+        })
+    {
+        eprintln!("[db] 后台完整性检查线程启动失败：{err}");
+    }
+}
+
+fn quick_check_background(db_path: &Path) -> Result<(), String> {
     let key = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
     let checked = QUICK_CHECKED
         .get_or_init(|| Mutex::new(std::collections::HashSet::new()));
     let mut set = checked.lock().unwrap_or_else(|e| e.into_inner());
     if set.contains(&key) {
-        return;
+        return Ok(());
     }
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
     let marker = check_failed_marker(db_path);
-    if let Err(err) = quick_check_report(conn) {
+    if let Err(err) = quick_check_report(&conn) {
         let _ = std::fs::write(
             &marker,
             format!("数据库完整性检查失败：{err}\n请备份 corpmail.db 后检查磁盘。\n"),
         );
         eprintln!("[db] 完整性检查失败（不阻断启动）：{err}；标记 {}", marker.display());
-        return;
+        return Err(err);
     }
     // 上次检查失败但本次恢复：清标记，避免横幅长期滞留
     if marker.exists() {
         let _ = std::fs::remove_file(&marker);
     }
     set.insert(key);
+    Ok(())
 }
 
 /// `PRAGMA quick_check`：返回 Ok(()) 表示「ok」，否则带 SQLite 原文错误。

@@ -38,6 +38,7 @@ Microsoft Store 首发版本（具体发布日期以商店提交为准；tag 在
 - 禁用 WebView 右键菜单，内嵌附件预览 iframe 一并生效。
 - 启动流程改为窗口先行：主窗口先显示静态启动页，配置加载、开库与历史数据修复在后台线程完成；启动各阶段耗时写入应用数据目录下的 `corpmail.startup.log`，并细化为 schema、完整性检查与五项存量修复的逐段耗时。
 - 历史正文乱码修复改为只对乱码候选按 id 读取 `body_html`，不再每批全量读取 HTML 正文，缩短首次连接存量库的启动时间。
+- 数据库 `quick_check` 改在后台独立连接执行，不再阻塞启动；失败仍写 `corpmail.db.check-failed` 并显示横幅，耗时继续记录在 `corpmail.startup.log`。
 - 废弃第三方云签名（SignPath）路线，NSIS 直装包明确不签名。
 
 ### 修复

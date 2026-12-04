@@ -2733,7 +2733,7 @@ fn r24_timezone_cache_ttl_short_and_sched_uses_fresh_zone() {
 
 #[test]
 fn r24_quick_check_detects_healthy_db() {
-    // R24 D3：PRAGMA quick_check 健康库返回 ok；db::open 后写标记文件供 UI 提示。
+    // R24 D3：PRAGMA quick_check 健康库返回 ok；后台检查失败才写标记供 UI 提示。
     let dir = std::env::temp_dir().join(format!("mbx-qc-r24-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -2757,15 +2757,15 @@ fn r24_quick_check_runs_once_per_path_per_process() {
     )
     .expect("db.rs 可读");
     let start = src
-        .find("fn quick_check_once(")
-        .expect("quick_check_once 存在");
+        .find("fn quick_check_background(")
+        .expect("quick_check_background 存在");
     let body = &src[start..];
     let body = &body[..body.find("\n}").unwrap_or(body.len())];
     let guard = body
         .find("if set.contains(&key)")
         .expect("同路径须短路已检查项");
     let check = body
-        .find("quick_check_report(conn)")
+        .find("quick_check_report(&conn)")
         .expect("未检查路径才执行 quick_check");
     assert!(
         guard < check,
@@ -2775,6 +2775,48 @@ fn r24_quick_check_runs_once_per_path_per_process() {
         body.contains("QUICK_CHECKED"),
         "每进程检查集合必须存在，避免每轮收件全库扫描"
     );
+}
+
+#[test]
+fn quick_check_background_clears_stale_marker() {
+    // 后台检查用独立只读连接跑通后必须清掉上次失败遗留的标记，
+    // 否则横幅会长期滞留。用带进程号的独立目录避免污染 QUICK_CHECKED 集合。
+    let dir = std::env::temp_dir().join(format!("mbx-qc-bg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("corpmail.db");
+    {
+        let conn = crate::db::open(&db_path).unwrap();
+        drop(conn);
+    }
+    let marker = crate::db::check_failed_marker(&db_path);
+    std::fs::write(&marker, "stale").unwrap();
+    crate::db::spawn_quick_check(db_path.clone(), |_| {});
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!marker.exists(), "健康库后台检查后须清除遗留损坏标记");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quick_check_background_reports_failure_without_panic() {
+    // 只读连接打不开时须走回调提示，不能 panic 或静默吞掉。
+    let dir = std::env::temp_dir().join(format!("mbx-qc-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // 传目录而非不存在的文件：普通 open 会自动建空库，目录才会真正打开失败。
+    crate::db::spawn_quick_check(dir.clone(), move |err| {
+        let _ = tx.send(err);
+    });
+    let err = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("打开失败必须回调上层出横幅");
+    assert!(!err.trim().is_empty(), "失败回调须带 SQLite 原文错误");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]

@@ -397,6 +397,25 @@ pub fn run() {
             // 已读回写 worker：合并窗口 + 单次连接批量 STORE（替代每封一次登录）
             spawn_seen_worker(app.clone());
             startup_log(anchor, started, "bootstrap: workers spawned");
+
+            // R24 D3 + 首启性能：PRAGMA quick_check 与库大小线性相关（实测 49s），
+            // 移出启动关键路径，后台独立连接跑一次；失败写损坏标记并追加横幅，
+            // 下次列表渲染/启动可见。路径取实际生效的 data_dir（回退场景 ≠ 解析目录）。
+            {
+                let db_path = app
+                    .state::<state::AppState>()
+                    .data_dir()
+                    .join("corpmail.db");
+                let handle: tauri::AppHandle = app.clone();
+                db::spawn_quick_check(db_path, move |err| {
+                    if let Some(st) = handle.try_state::<state::AppState>() {
+                        st.push_startup_notice(format!(
+                            "数据库完整性检查失败：{err}\n请备份 corpmail.db 并检查磁盘。"
+                        ));
+                    }
+                });
+            }
+            startup_log(anchor, started, "bootstrap: quick check backgrounded");
             Ok(())
         };
 

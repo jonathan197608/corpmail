@@ -144,6 +144,36 @@ MUTATIONS = {
 """,
         node_tests("r17-compose-leave.test.mjs", "r14-settings-state.test.mjs"),
     ),
+    # 首启性能：把 quick_check 退回开库同步路径 → 启动护栏必须变红。
+    "perf_quick_check_back_on_open_path": (
+        "src-tauri/src/db.rs",
+        r"""    // R24 D3 + 首启性能：quick_check 代价与库大小线性相关（实测 5 万封库约 49s），
+    // 已从开库关键路径移出，改由 spawn_quick_check 在后台用独立连接跑一次。
+    // 开库只做 PRAGMA 与结构迁移，不再全库扫描；后台失败仍写标记供 UI 提示。
+    Ok(conn)
+""",
+        r"""    // 变异：退回开库同步 quick_check（5 万封库 +49s 启动阻塞）
+    let _ = quick_check_report(&conn);
+    Ok(conn)
+""",
+        rust_test("startup_quick_check_runs_off_critical_path"),
+    ),
+    # 首启性能：后台检查退回只读连接 → FTS5 倒排索引校验要写临时表而失败，
+    # 陈旧损坏标记无法清除，行为测试必须变红（编译通过）。
+    "perf_quick_check_read_only_conn": (
+        "src-tauri/src/db.rs",
+        r"""    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+""",
+        r"""    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+""",
+        rust_test("quick_check_background_clears_stale_marker"),
+    ),
 }
 
 

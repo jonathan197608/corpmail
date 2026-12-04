@@ -1058,6 +1058,59 @@ fn r28_startup_stages_written_to_log_file() {
 }
 
 #[test]
+fn startup_quick_check_runs_off_critical_path() {
+    // 5 万封库 quick_check 实测 49s：必须移出 db::open，改后台只读连接，
+    // 启动链在 workers 起来后调度；失败写标记并经启动横幅提示。
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let db = rs_strip_line_comments(
+        &std::fs::read_to_string(manifest.join("src/db.rs")).expect("db.rs 可读"),
+    );
+    let start = db.find("pub fn open(").expect("open 存在");
+    let end = db[start..]
+        .find("\n}\n")
+        .map(|i| start + i)
+        .expect("open 函数结束");
+    let open_body = &db[start..end];
+    assert!(
+        !open_body.contains("quick_check"),
+        "开库路径不得同步跑 quick_check：{open_body}"
+    );
+    let qc_start = db
+        .find("fn quick_check_background(")
+        .expect("后台检查函数存在");
+    let qc_end = db[qc_start..]
+        .find("\n}\n")
+        .map(|i| qc_start + i)
+        .expect("后台检查函数结束");
+    let qc_body = &db[qc_start..qc_end];
+    assert!(
+        qc_body.contains("Connection::open(db_path)"),
+        "FTS5 quick_check 需写临时表，后台须用独立可读写连接：{qc_body}"
+    );
+    assert!(
+        qc_body.contains("busy_timeout"),
+        "后台连接须设 busy_timeout，避免与写入线程撞锁：{qc_body}"
+    );
+    assert!(db.contains("spawn_quick_check"), "须有后台检查入口");
+
+    let lib = rs_strip_line_comments(
+        &std::fs::read_to_string(manifest.join("src/lib.rs")).expect("lib.rs 可读"),
+    );
+    assert!(
+        lib.contains("\"bootstrap: quick check backgrounded\""),
+        "须有后台调度打点以区分启动关键路径"
+    );
+    let pos = lib
+        .find("db::spawn_quick_check(")
+        .expect("启动链须调度后台完整性检查");
+    let nearby = &lib[pos..std::cmp::min(pos + 600, lib.len())];
+    assert!(
+        nearby.contains("push_startup_notice"),
+        "检查失败须追加启动横幅：{nearby}"
+    );
+}
+
+#[test]
 fn r27_fetch_status_retry_uses_shared_button_style() {
     // R27 用户反馈：错误态「重试」是裸 button，格式简陋。模板必须复用
     // .btn.small，CSS 必须有错误行布局，否则会回退到浏览器默认样式。
