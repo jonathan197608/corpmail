@@ -90,11 +90,23 @@ try {
     $manifestText -replace $identPattern, ('${1}' + $Version + '.0' + '${2}') |
         Set-Content $manifestPath -Encoding UTF8 -NoNewline
 
-    # ---- winapp pack（未签名：商店认证后微软代签，上传签名一律被替换）----
+    # ---- winapp package（未签名：不传 --cert 即默认不签；商店认证后微软代签）----
+    # CLI 新版把 pack 改名为 package，并移除 --no-sign：旧写法会直接报
+    # "Unrecognized command or argument '--no-sign'"（exit 1）。显式传
+    # --manifest 指向已注入版本的副本，避免 auto-detect 挑错目录里的清单。
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $msix = Join-Path $OutDir "CorpMail_$Version.0_x64.msix"
-    & $winapp pack $Stage --output $msix --no-sign
-    if ($LASTEXITCODE -ne 0) { Write-Error "[msix] winapp pack 失败（exit $LASTEXITCODE）" }
+    # winapp 把失败原因写在 stdout/stderr；默认直连控制台时 ps5.1 的
+    # $ErrorActionPreference=Stop 会把 stderr 当异常记录吞掉，只剩 exit 1。
+    # 这里临时放宽并合并捕获，失败时把原文一起吐出来（诊断用，不改退出码）。
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $packLog = (& $winapp package $Stage --output $msix --manifest $manifestPath 2>&1 | Out-String)
+    $ErrorActionPreference = $prevPref
+    if ($packLog.Trim()) { Write-Host $packLog }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "[msix] winapp package 失败（exit $LASTEXITCODE）：`n$packLog"
+    }
 
     # ---- 输出 ----
     Write-Host ""

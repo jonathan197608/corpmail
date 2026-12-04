@@ -69,7 +69,7 @@ git clone https://github.com/jonathan197608/corpmail && cd corpmail
 # 2) 安装并测试 NSIS 包（功能验收在本机 NSIS 渠道完成）
 #    验证点：① 首启向导正常 ② 数据目录 = %APPDATA%\com.corpmail.desktop
 
-# 3) 出商店提交包（复制 manifest + 图标 + exe/dll 到同一目录 → winapp pack）
+# 3) 出商店提交包（复制 manifest + 图标 + exe/dll 到同一目录 → winapp package）
 powershell -ExecutionPolicy Bypass -File scripts\build-msix.ps1
 # 产物：store-assets/msix/out/CorpMail_0.3.0.0_x64.msix（未签名，微软代签）
 ```
