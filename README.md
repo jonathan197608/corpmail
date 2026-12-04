@@ -114,12 +114,11 @@ scripts/dev-macos.sh             # 构建 → 重签 → 启动
 
 ```bash
 python3 e2e/check-mutation-anchors.py  # 先自检全部变异锚点唯一性（exit 1=锚点漂移须先修，不得算 KILL）
-cd src-tauri
-cargo clippy --all-targets --offline -- -D warnings
-cargo clippy --all-targets --offline --target x86_64-pc-windows-gnu -- -D warnings  # Windows 交叉目标（build-windows.sh 同款，不可与上式并行）
-cargo test --lib --offline -- --test-threads=1  # 单测各自持临时目录 + 钥匙串走 keyfile 分支，须串行
-cd .. && node --test e2e/unit/*.test.mjs  # 前端行为测试（Node vm 假 DOM/假时钟；已并入 run.sh 第 0 步）
-cd .. && ./e2e/run.sh                   # 完整 GUI E2E（三阶段；第 0 步含前端行为测试）
+(cd src-tauri && cargo clippy --all-targets --offline -- -D warnings)
+(cd src-tauri && cargo clippy --all-targets --offline --target x86_64-pc-windows-gnu -- -D warnings)  # Windows 交叉目标（build-windows.sh 同款，不可与上式并行）
+(cd src-tauri && cargo test --lib --offline -- --test-threads=1)  # 单测各自持临时目录 + 钥匙串走 keyfile 分支，须串行
+node --test e2e/unit/*.test.mjs  # 前端行为测试（Node vm 假 DOM/假时钟；已并入 run.sh 第 0 步）
+./e2e/run.sh                     # 完整 GUI E2E（三阶段；第 0 步含前端行为测试）
 ```
 
 门禁须在离线模式复现终值；两条 clippy 命令**不可并行**，变异验证不得与全量门禁并行，输出重定向后核对 `test result:` / `Finished`。依赖 CVE 扫描用 `cargo audit` 按需单独跑，不计入上述全绿终值。
@@ -160,7 +159,7 @@ cd e2e && CORPMAIL_E2E_BACKGROUND=1 CORPMAIL_E2E_NO_EXIT=1 CORPMAIL_E2E_HOME="$P
 | Windows 直发（NSIS） | `scripts/build-windows.sh` | `src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/*-setup.exe` |
 | Microsoft Store（MSIX） | Windows 侧跑 `scripts/build-msix.ps1` | `*.msix` |
 
-发版前先跑完上面的本地门禁；NSIS 产物由人工在 Releases 页上传并填写 SHA-256，MSIX 走 Partner Center 提交，提交后再打 `v*` 标签。
+发版前先跑完上面的本地门禁；NSIS 产物由人工在 Releases 页上传并填写 SHA-256，MSIX 走 Partner Center 提交，提交后再打 `v*` 标签。每次发版必须从当前 HEAD 重新构建 NSIS，不得复用上次构建留下的安装器；MSIX 也必须从新 NSIS 安装后的目录打包。
 
 ### 应用内更新（暂未启用）
 

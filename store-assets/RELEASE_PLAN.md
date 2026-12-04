@@ -40,6 +40,10 @@ AppData 虚拟化已禁用，两渠道数据互通；单实例互斥不跨渠道
 2. 该机已用 `CorpMail_0.3.0_x64-setup.exe` 安装并验证应用（NSIS 渠道，
    记下安装目录，默认 `C:\Program Files\CorpMail`，下文以 `D:\CorpMail` 为例）
 
+> **禁止复用磁盘上的旧 NSIS 产物**：当前 `src-tauri/target/.../nsis/CorpMail_0.3.0_x64-setup.exe`
+> 的 mtime 为 2026-11-30 13:59，早于 R27 之后的全部修复（含 R27–R44），直接从它重打 MSIX 会把
+> 已修缺陷带进商店包。必须从当前 HEAD 重跑 `scripts/build-windows.sh`，再用新 NSIS 重打 MSIX。
+
 > 本机测试与功能验收均在 NSIS 渠道完成，MSIX 只出未签名商店提交包
 > （商店认证后微软代签，上传时的签名一律被替换，无需本地证书）
 
@@ -127,7 +131,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-msix.ps1
 | 商店图标 6 规格（44/50/150/310/620 + Wide） | ✅ |
 | listing 中英双语 + 认证备注英文 | ✅ |
 | 隐私声明（zh-CN 主用 + en-US 备用） | ✅ 仓库根目录公开路径，listing 描述已对齐 |
-| 截图 5 张 1920×1080 | ✅ 2026-11-26 换为当前版本 E2E 实机渲染（原 2026-10-29 旧 UI 已弃用） |
+| 截图 5 张 1920×1080 | ✅ 2026-12-04 用当前 HEAD 的三阶段 E2E 实机渲染重生成（列表行内按钮移除、顶栏跨页全选归位、侧栏收取状态与高亮均为最新版；原 11-26 旧 UI 截图已弃用） |
 | build-msix.ps1（PowerShell 原生，WinApp CLI 打包） | ✅ |
 | 版本 0.3.0 全链统一 | ✅ |
 | identifier/数据目录 com.corpmail.desktop | ✅ 本版统一（无存量用户，无需迁移） |
