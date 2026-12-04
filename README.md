@@ -33,7 +33,7 @@ Tauri 2 + htmx 构建，Rust 端渲染，运行时无 Node 依赖。预置中国
 - **Microsoft Store（MSIX）**：商店渠道分发，认证后可从商店获取；安装包由 Microsoft 商店签名
 - **GitHub Release / 内网（NSIS）**：见 [Releases](https://github.com/jonathan197608/corpmail/releases)，运行 `CorpMail_<version>_x64-setup.exe`（随 Cargo.toml 版本号，例如 `CorpMail_0.3.0_x64-setup.exe`）默认安装到 `C:\Program Files\CorpMail`。该安装器**未做代码签名**，首次运行时 Windows SmartScreen 会提示「未知发布者」，需点「更多信息 → 仍要运行」
 
-> 两种渠道共享同一数据目录（`%APPDATA%\com.corpmail.desktop`），数据互通；单实例互斥不跨渠道，请勿同时运行两个渠道实例。安装器内嵌 WebView2 官方引导器（静默模式），无 Runtime 的机器会自动安装。
+> 两种渠道相互独立：MSIX 默认写虚拟化，`%APPDATA%` 写入进包私有目录，与 NSIS 渠道不共享数据；单实例互斥也不跨渠道，请勿同时运行两个渠道实例。若要在两渠道间共用邮件存档，首次启动向导里把数据目录选到同一个外部路径。安装器内嵌 WebView2 官方引导器（静默模式），无 Runtime 的机器会自动安装。
 
 首次启动按向导填写邮箱账号（默认服务器已按中国电信企业邮箱预填：IMAP `imap.chinatelecom.cn:993` / SMTP `smtp.chinatelecom.cn:465`）。数据保存目录**默认为空且必须由用户选择**，未选择无法继续；集团邮箱的两条 OA 指引（生成客户端专用密码、选择拉取范围）只在首次设置且域名匹配 `chinatelecom.cn` 时展示在页面顶部。
 

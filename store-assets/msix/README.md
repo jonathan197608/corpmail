@@ -30,11 +30,16 @@ store-assets/
 
 - **NSIS 渠道**（官网/GitHub 直发）与 **Store 渠道**（MSIX）可同时装在一台机器上——
   两者身份标识不同，互不覆盖。
-- AppData 虚拟化已声明禁用，两渠道读写**同一个** `%APPDATA%\com.corpmail.desktop` 数据目录：
-  - 从 NSIS 切 Store：邮件/配置/密码原样继承
-  - 但两渠道**同时运行**时会双进程写同一 SQLite——
-    单实例互斥体（tauri-plugin-single-instance）**不跨渠道生效**，
+- MSIX 使用默认写虚拟化：对 `%APPDATA%` 的写入进包私有目录，
+  与 NSIS 渠道的 `%APPDATA%\com.corpmail.desktop` **各自独立**——
+  - 从 NSIS 切 Store：默认不会继承邮件/配置/密码；首次启动向导把数据目录选到
+    与 NSIS 相同的外部路径即可共用存档（配置/凭据 still 按各渠道独立存放）
+  - MSIX 卸载会清掉包私有目录里的数据；需要保留的邮件请放在外部数据目录
+  - 单实例互斥体（tauri-plugin-single-instance）**不跨渠道生效**，
     请勿双渠道同时开应用；日常使用建议二选一。
+- 不使用 `desktop6:*WriteVirtualization=disabled`：它必须配套 `unvirtualizedResources`
+  受限能力，商店提交需额外审核，微软限定用途（部分桌面游戏/外部位置打包），
+  不为数据互通承担上架被拒风险。
 - Server 2016 无商店，公司内网验收环境固定走 NSIS 渠道，不受影响。
 
 ## 截图清单（提交到 Partner Center「截图」区）

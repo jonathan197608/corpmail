@@ -28,8 +28,7 @@
 **渠道策略**：生产版本只发布 NSIS（GitHub Release / 内网）与 Microsoft Store（MSIX）两个渠道，长期并存。
 NSIS 面向公司内网/Server 2016 等无商店环境；Store 面向公网用户。
 macOS 仅作为本地开发与交叉构建 Windows 包的宿主，不产出 dmg、不进入生产发布交付。
-AppData 虚拟化已禁用，两渠道数据互通；单实例互斥不跨渠道，文档已注明
-"同机勿双渠道同时运行"。
+MSIX 使用默认写虚拟化，与 NSIS 渠道数据各自独立（首次启动向导可把数据目录选到同一外部路径共用存档）；单实例互斥不跨渠道，文档已注明"同机勿双渠道同时运行"。不为数据互通声明 `unvirtualizedResources` 受限能力——商店提交需额外审核且微软限定用途。
 
 ## 二、阶段 1：构建商店包（Windows 机）
 
@@ -121,13 +120,13 @@ powershell -ExecutionPolicy Bypass -File scripts\build-msix.ps1
 |---|---|
 | 商店包有致命缺陷 | Partner Center「停止获取」→ 修后提新版本（版本号+1） |
 | 想下架 | 提交里选"停止提供"，已装用户不受影响 |
-| MSIX 与 NSIS 数据冲突 | 虚拟化已禁用理论上不发生；若发生：停止商店渠道分发，回归 NSIS 单渠道 |
+| MSIX 与 NSIS 数据各自独立 | 默认写虚拟化下两渠道不共享 `%APPDATA%`；需要共用存档时首次启动向导把数据目录选到同一外部路径；若出现双写冲突：停止商店渠道分发，回归 NSIS 单渠道 |
 
 ## 七、当前状态清单（Assets readiness）
 
 | 项 | 状态 |
 |---|---|
-| AppxManifest（Identity/Publisher/语言 zh-CN/虚拟化禁用） | ✅ 定稿 |
+| AppxManifest（Identity/Publisher/语言 zh-CN/默认写虚拟化，无受限能力） | ✅ 定稿 |
 | 商店图标 6 规格（44/50/150/310/620 + Wide） | ✅ |
 | listing 中英双语 + 认证备注英文 | ✅ |
 | 隐私声明（zh-CN 主用 + en-US 备用） | ✅ 仓库根目录公开路径，listing 描述已对齐 |

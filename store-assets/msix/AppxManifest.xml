@@ -11,8 +11,7 @@
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
-  IgnorableNamespaces="uap uap10 rescap desktop6">
+  IgnorableNamespaces="uap uap10 rescap">
 
   <!-- 版本四段制，末段固定 0（商店规则）；随应用 CARGO_PKG_VERSION 同步 -->
   <Identity
@@ -25,11 +24,10 @@
     <DisplayName>CorpMail 企业邮箱客户端</DisplayName>
     <PublisherDisplayName>Jonathan Huang</PublisherDisplayName>
     <Logo>assets\Square150x150Logo.png</Logo>
-    <!-- 禁用 AppData/注册表写虚拟化：不声明时 MSIX 会把 %APPDATA% 写重定向到包私有
-         路径，导致邮件库与 NSIS 渠道分裂（切渠道丢存档、卸载清空数据）。禁用后
-         两渠道共用 %APPDATA%\com.corpmail.desktop，数据互通可迁移 -->
-    <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
-    <desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>
+    <!-- 不声明 desktop6:*WriteVirtualization：该写法必须配套 unvirtualizedResources
+         受限能力，商店提交需额外审核且微软限定用途（仅部分桌面游戏/外部位置打包），
+         不为数据互通承担上架风险。MSIX 走默认写虚拟化：%APPDATA% 写入进包私有目录，
+         与 NSIS 渠道数据各自独立；首次启动向导把数据目录选到同一个外部路径即可共享存档。 -->
     <!-- 运行时完整性检查：Enforcement 是 uap10:Content 的属性，不能写成子元素；
          MinVersion 17763 < 19041，uap10 已列入 IgnorableNamespaces，老系统忽略此元素 -->
     <uap10:PackageIntegrity>
@@ -51,10 +49,6 @@
     <!-- win32 桌面应用完整信任（商店政策 10.2 允许桌面应用走此通道）；
          邮件收发由应用自身 SMTP/IMAP 直连实现，无需网络/文件/摄像头能力 -->
     <rescap:Capability Name="runFullTrust"/>
-    <!-- Properties 里 desktop6:*WriteVirtualization=disabled 必须配套此受限能力，
-         否则 MakeAppx 报 80080204 requires "unvirtualizedResources" capability。
-         作用：%APPDATA%\com.corpmail.desktop 不重定向到包私有目录，与 NSIS 渠道共用存档。 -->
-    <rescap:Capability Name="unvirtualizedResources"/>
   </Capabilities>
 
   <Applications>
