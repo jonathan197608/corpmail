@@ -49,8 +49,12 @@
 
   <Capabilities>
     <!-- win32 桌面应用完整信任（商店政策 10.2 允许桌面应用走此通道）；
-         无网络/文件/摄像头等额外能力声明，邮件收发由应用自身 SMTP/IMAP 直连实现 -->
+         邮件收发由应用自身 SMTP/IMAP 直连实现，无需网络/文件/摄像头能力 -->
     <rescap:Capability Name="runFullTrust"/>
+    <!-- Properties 里 desktop6:*WriteVirtualization=disabled 必须配套此受限能力，
+         否则 MakeAppx 报 80080204 requires "unvirtualizedResources" capability。
+         作用：%APPDATA%\com.corpmail.desktop 不重定向到包私有目录，与 NSIS 渠道共用存档。 -->
+    <rescap:Capability Name="unvirtualizedResources"/>
   </Capabilities>
 
   <Applications>
