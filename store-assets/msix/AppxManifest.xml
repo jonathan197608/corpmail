@@ -21,7 +21,7 @@
     Publisher="CN=3DAC9C91-AE75-4F8D-A413-16DBAF29757A"/>
 
   <Properties>
-    <DisplayName>CorpMail 企业邮箱客户端</DisplayName>
+    <DisplayName>corpmail</DisplayName>
     <PublisherDisplayName>Jonathan Huang</PublisherDisplayName>
     <Logo>assets\Square150x150Logo.png</Logo>
     <!-- 不声明 desktop6:*WriteVirtualization：该写法必须配套 unvirtualizedResources
