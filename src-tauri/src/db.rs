@@ -40,11 +40,17 @@ pub fn open(db_path: &Path) -> rusqlite::Result<Connection> {
         Ok(s.to_lowercase())
     })?;
     migrate(&mut conn)?;
+    if crate::state::in_bootstrap_freeze() {
+        crate::startup_stage("bootstrap: db schema ready");
+    }
     // R24 D3：页级完整性检查。quick_check 只查页结构、不校验索引一致性，
     // 代价与库大小线性相关但远低于完整 check；失败不阻断启动（外置盘暂时
     // 不可达/超大库误判时仍能进应用），改为落标记供 UI 提示「数据库可能损坏」。
     // 独立复审 P2：只在该路径首次 open 时检查，避免每轮收件的 db::open 全库扫描。
     quick_check_once(db_path, &conn);
+    if crate::state::in_bootstrap_freeze() {
+        crate::startup_stage("bootstrap: db quick_check done");
+    }
     Ok(conn)
 }
 

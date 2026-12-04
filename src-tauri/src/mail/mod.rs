@@ -1084,20 +1084,19 @@ pub fn repair_mojibake_bodies(conn: &mut rusqlite::Connection) -> Result<(), Str
         conn,
         MARK,
         |c, after| {
+            // 审计 R45：旧实现每批把 500 行的 body_html 一起读出来。HTML 正文
+            // 通常远大于 body_text，大信箱首启时这里是最重的 I/O。改为先只读
+            // id/body_text，在 Rust 侧筛出乱码候选，apply 阶段再按 id 单查 HTML。
             let mut stmt = c
                 .prepare(
-                    "SELECT id, body_text, COALESCE(body_html, '') FROM emails
+                    "SELECT id, body_text FROM emails
                      WHERE id > ?1 AND body_text IS NOT NULL AND body_text <> ''
                      ORDER BY id LIMIT ?2",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(rusqlite::params![after, REPAIR_CHUNK], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })
                 .map_err(|e| e.to_string())?
                 .filter_map(Result::ok)
@@ -1105,16 +1104,23 @@ pub fn repair_mojibake_bodies(conn: &mut rusqlite::Connection) -> Result<(), Str
             let scanned = rows.last().map(|r| r.0).unwrap_or(after);
             let todo = rows
                 .into_iter()
-                .filter(|(_, bt, _)| looks_mojibake(bt))
+                .filter(|(_, bt)| looks_mojibake(bt))
                 .collect::<Vec<_>>();
             Ok((todo, scanned))
         },
         |tx, row| {
-            let (id, bt, bh) = row;
+            let (id, bt) = row;
+            let bh: String = tx
+                .query_row(
+                    "SELECT COALESCE(body_html, '') FROM emails WHERE id = ?1",
+                    [*id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
             let from_html = if bh.trim().is_empty() {
                 None
             } else {
-                let derived = decode_entities(&strip_html(bh)).trim().to_string();
+                let derived = decode_entities(&strip_html(&bh)).trim().to_string();
                 (!derived.is_empty() && !looks_mojibake(&derived)).then_some(derived)
             };
             let Some(new_bt) = from_html.or_else(|| recover_gbk_mojibake(bt)) else {
@@ -1122,7 +1128,7 @@ pub fn repair_mojibake_bodies(conn: &mut rusqlite::Connection) -> Result<(), Str
             };
             tx.execute(
                 "UPDATE emails SET body_text = ?2, body_tokens = ?3 WHERE id = ?1",
-                rusqlite::params![id, new_bt, tokenize(&new_bt)],
+                rusqlite::params![*id, new_bt, tokenize(&new_bt)],
             )
             .map_err(|e| e.to_string())?;
             Ok(())

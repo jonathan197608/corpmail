@@ -1018,6 +1018,43 @@ fn r28_startup_stages_written_to_log_file() {
             "启动阶段打点缺失：{stage}"
         );
     }
+    assert!(
+        src.contains("pub(crate) fn startup_stage"),
+        "开库/修复内部阶段必须能写同一份启动日志"
+    );
+    // R45：184s 卡在 db opened 之前，必须把该段拆成可定位的子阶段。
+    let state_src = rs_strip_line_comments(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/state.rs"),
+        )
+        .expect("state.rs 可读"),
+    );
+    for stage in [
+        "bootstrap: db open begin",
+        "bootstrap: db open done",
+        "bootstrap: contacts backfill done",
+        "bootstrap: contacts stats done",
+        "bootstrap: subject repair done",
+        "bootstrap: body repair done",
+        "bootstrap: thread keys done",
+    ] {
+        assert!(
+            state_src.contains(&format!("\"{stage}\"")),
+            "存量修复子阶段打点缺失：{stage}"
+        );
+    }
+    let db_src = rs_strip_line_comments(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db.rs"),
+        )
+        .expect("db.rs 可读"),
+    );
+    for stage in ["bootstrap: db schema ready", "bootstrap: db quick_check done"] {
+        assert!(
+            db_src.contains(&format!("\"{stage}\"")),
+            "开库子阶段打点缺失：{stage}"
+        );
+    }
 }
 
 #[test]

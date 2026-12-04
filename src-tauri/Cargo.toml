@@ -26,7 +26,7 @@ encoding_rs = "0.8"                                        # 正文编码修复�
 toml = "0.8"                                               # 独立配置文件 corpmail.toml（M5：数据目录/服务器/账号，随锚点目录常驻）
 
 # --- 邮箱核心（M1 起，设计 §10.2）---
-rusqlite = { version = "0.31", features = ["bundled", "functions"] }   # SQLite 3.45，FTS5 默认开启（§3）
+rusqlite = { version = "0.31", features = ["bundled", "functions"] }         # SQLite 3.45，FTS5 默认开启（§3）
 keyring = "4"                                              # OS 凭据保管（§5.4）
 aes-gcm = "0.10"                                           # keyfile 回退加密（§5.4）
 base64 = "0.22"                                            # keyfile/密码辅助编码
@@ -49,6 +49,10 @@ ureq = "2"
 tauri-plugin-notification = "2"
 # E2E 测试专用（feature `e2e`，见文件末尾 [features]；release 构建不编入）
 tauri-plugin-wdio-webdriver = { version = "1", optional = true }
+
+# 仅测试构建启用 rusqlite trace，生产包不带该 feature；用于钉死存量修复的查询形状。
+[dev-dependencies]
+rusqlite = { version = "0.31", features = ["bundled", "functions", "trace"] }
 
 # --- Windows 交付（设计 §11.2/11.3 v3.4：官方 NSIS 安装器）---
 # 零 vendor：上游 webview2-com-sys 0.39.1 gnu 目标动态链接 WebView2Loader.dll，

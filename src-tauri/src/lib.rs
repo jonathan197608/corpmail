@@ -538,9 +538,21 @@ pub fn run() {
 /// 启动阶段诊断日志（R28）：Windows GUI 子系统无控制台，stderr 没人看得见；
 /// 每次启动截断一次并追加阶段耗时，用户报「进程在、窗口不来」时能直接定位卡点。
 /// 诊断设施失败一律静默，不阻断启动。
+static STARTUP_CLOCK: std::sync::OnceLock<(std::path::PathBuf, std::time::Instant)> =
+    std::sync::OnceLock::new();
+
 fn startup_log_reset(anchor: &std::path::Path) {
     let _ = std::fs::create_dir_all(anchor);
     let _ = std::fs::write(anchor.join("corpmail.startup.log"), "");
+    // 供 bootstrap 内部的细粒度打点复用同一零点；与外层 started 相差 <1ms。
+    let _ = STARTUP_CLOCK.set((anchor.to_path_buf(), std::time::Instant::now()));
+}
+
+/// 开库/修复等内部阶段打点。未走启动链（单测直接调 open/repair）时 no-op。
+pub(crate) fn startup_stage(stage: &str) {
+    if let Some((anchor, started)) = STARTUP_CLOCK.get() {
+        startup_log(anchor, *started, stage);
+    }
 }
 
 fn startup_log(anchor: &std::path::Path, started: std::time::Instant, stage: &str) {

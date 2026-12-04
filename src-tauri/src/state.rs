@@ -455,6 +455,11 @@ pub fn enter_bootstrap_freeze() {
     BOOTSTRAP_FREEZE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// 仅启动关键路径内的 `db::open` 才写诊断日志，避免收件/发送 worker 反复追加。
+pub(crate) fn in_bootstrap_freeze() -> bool {
+    BOOTSTRAP_FREEZE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// 迁移冻结期的统一提示（路由 409 / 收件 / 发送 worker 共用同一句中文）
 pub const MIGRATION_PENDING_MSG: &str = "数据已迁移，请重启应用后继续（当前进程内的修改不会保存）";
 
@@ -674,8 +679,10 @@ impl AppState {
     ) -> Result<Self, String> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| format!("数据目录无法创建（{}）：{e}", data_dir.display()))?;
+        crate::startup_stage("bootstrap: db open begin");
         let mut conn = crate::db::open(&data_dir.join("corpmail.db"))
             .map_err(|e| format!("数据库无法打开（{}）：{e}", data_dir.display()))?;
+        crate::startup_stage("bootstrap: db open done");
         // 联系人库一次性回填（v4 升级/首启）：contacts 非空即跳过，失败不阻断启动。
         // 审计 R52：以下五个存量修复全部改「按 id 分块 + 每批独立事务 + 游标续跑」，
         // 修完只剩一次空查询。仍在启动路径同步执行而不另起后台线程：修复要写
@@ -684,25 +691,30 @@ impl AppState {
         if let Err(err) = crate::mail::contacts::backfill(&mut conn) {
             eprintln!("[contacts] 历史邮件回填失败（忽略）：{err}");
         }
+        crate::startup_stage("bootstrap: contacts backfill done");
         // 联系人统计存量修复（v11 一次性）：修正早期把 updated_at 写成入库
         // 时间的问题（最近联系/往来次数按历史邮件重算），幂等，失败不阻断
         if let Err(err) = crate::mail::contacts::repair_stats(&mut conn) {
             eprintln!("[contacts] 统计修复失败（忽略）：{err}");
         }
+        crate::startup_stage("bootstrap: contacts stats done");
         // 历史主题 GBK 乱码一次性修复（幂等，修完无 U+00xx 即空扫）
         if let Err(err) = crate::mail::repair_gbk_subjects(&mut conn) {
             eprintln!("[repair] 主题乱码修复失败（忽略）：{err}");
         }
+        crate::startup_stage("bootstrap: subject repair done");
         // 历史正文乱码一次性修复（v12）：优先用同源 body_html 派生文本写回，
         // 无 HTML 时按 GB18030 逆推；同步重算 body_tokens 保 FTS 一致。
         // marker 只跑一次，失败不阻断启动（显示侧另有 preview_text 兜底）
         if let Err(err) = crate::mail::repair_mojibake_bodies(&mut conn) {
             eprintln!("[repair] 正文乱码修复失败（忽略）：{err}");
         }
+        crate::startup_stage("bootstrap: body repair done");
         // 会话归组键存量回填（v8 升级/首启）：在主题修复后执行，基于已修复 subject
         if let Err(err) = crate::mail::backfill_thread_keys(&mut conn) {
             eprintln!("[thread] 会话归组键回填失败（忽略）：{err}");
         }
+        crate::startup_stage("bootstrap: thread keys done");
         // D6：配置损坏自愈后从备份恢复了数据目录指针——提示用户原文已备份，
         // 避免「配置 mysteriously 空了」的困惑；指针本身已由启动链一次加载带回。
         // D6 横幅只认「本次确实自愈」：历史 broken-* 备份会长期保留，

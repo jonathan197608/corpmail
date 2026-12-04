@@ -4,6 +4,16 @@
 use super::*;
 use crate::state::AppState;
 
+// R45：钉死「body_html 只按候选行懒读」——trace 回调只接受 fn 指针，
+// 用静态缓冲收集 SQL（测试单线程执行，见门禁 --test-threads=1）。
+static TRACED_SQL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+fn trace_sql(sql: &str) {
+    TRACED_SQL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(sql.to_owned());
+}
+
 #[test]
 fn sanitize_html_removes_xss_vectors() {
     let raw = r#"<p style="color:red">hi<script>alert(1)</script><img src="x" onerror="alert(1)"><a href="javascript:alert(1)">link</a></p>"#;
@@ -410,6 +420,61 @@ fn repair_mojibake_bodies_rewrites_from_html_and_runs_once() {
         })
         .unwrap();
     assert_eq!(after, garbled, "marker 生效后不应二次改写");
+    drop(conn);
+    cleanup(&dir);
+}
+
+/// R45：正文修复只给乱码候选查 body_html；正常正文的大 HTML 不得进分块扫描。
+#[test]
+fn repair_mojibake_bodies_reads_html_only_for_candidates() {
+    let dir = std::env::temp_dir().join(format!("corpmail-repair-html-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut conn = crate::db::open(&dir.join("corpmail.db")).unwrap();
+
+    let insert = "INSERT INTO emails(direction, folder, status, from_addr, to_addrs, subject,
+                      body_text, body_html, subject_tokens, body_tokens, unread, created_at)
+                  VALUES ('in','inbox','received','a@x.cn','b@x.cn','会议', ?1, ?2, '会 议', ?3, 0, 1)";
+    for (good, tag) in [
+        ("会议纪要：请于本周五前提交季度报表与预算说明", "one"),
+        ("请检查附件中的表格并回复确认收到", "two"),
+    ] {
+        let (garbled, _, _) = encoding_rs::GB18030.decode(good.as_bytes());
+        let garbled = garbled.into_owned();
+        assert!(looks_mojibake(&garbled));
+        conn.execute(
+            insert,
+            rusqlite::params![garbled, format!("<p>{good}</p>"), format!("分 词 {tag}")],
+        )
+        .unwrap();
+    }
+    let big_html = format!("<p>{}</p>", "x".repeat(2000));
+    conn.execute(insert, rusqlite::params!["正常正文", big_html, "正 常"])
+        .unwrap();
+
+    TRACED_SQL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    conn.trace(Some(trace_sql));
+    repair_mojibake_bodies(&mut conn).unwrap();
+    conn.trace(None);
+    let traced = TRACED_SQL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    let html_selects = traced
+        .iter()
+        .filter(|s| s.contains("body_html") && s.contains("FROM emails"))
+        .count();
+    assert_eq!(html_selects, 2, "只按两个乱码候选查 HTML：{traced:?}");
+    assert!(
+        traced
+            .iter()
+            .all(|s| !(s.contains("body_html") && s.contains("LIMIT"))),
+        "分块扫描不得再读 body_html：{traced:?}"
+    );
+    let normal: String = conn
+        .query_row("SELECT body_text FROM emails WHERE id = 3", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(normal, "正常正文", "正常正文不得误改");
     drop(conn);
     cleanup(&dir);
 }
