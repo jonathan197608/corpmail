@@ -49,13 +49,29 @@ pub fn open(db_path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+/// 锁竞争错误识别：SQLite 忙锁/schema 锁竞争报 `database is locked`（SQLITE_BUSY），
+/// 与真实页/索引损坏（`malformed` / `corrupt`）是两回事。FTS5 校验倒排索引时要回
+/// 外部内容表逐行比对，启动期五项修复 + 首轮收件密集写，很容易撞上这个瞬时错误。
+/// 这类错误只说明检查那一刻有并发写，不代表邮件数据有问题，不能出损坏横幅。
+pub(crate) fn is_lock_contention(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("database is busy")
+        || lower.contains("sqlite_busy")
+        || lower.contains("sqlite_locked")
+}
+
+/// 锁竞争退避（秒）：启动期写密集集中在前十几秒，1/3/5s 三次基本能过。
+const QUICK_CHECK_RETRY_DELAYS: [u64; 3] = [1, 3, 5];
+
 /// 后台跑一次 `PRAGMA quick_check`，不阻塞启动与界面。
 ///
 /// 用独立可读写连接（非只读）：FTS5 外部内容表的 quick_check 内部要写临时表，
 /// 只读连接会报 `unable to validate the inverted index ... attempt to write a
 /// readonly database`（实测）。WAL 下独立连接与主库读写不互阻，且检查期间不持
-/// 主连接。失败不 panic、不阻断任何功能（外置盘暂时不可达仍能进应用），只写
-/// `corpmail.db.check-failed` 并回调上层追加启动横幅；成功则清旧标记。
+/// 主连接。真损坏才写 `corpmail.db.check-failed` 并回调上层追加启动横幅；
+/// 瞬时锁竞争则退避重试，重试耗尽仅记日志、不出告警，下次启动仍会重试。
 pub fn spawn_quick_check(
     db_path: PathBuf,
     on_failure: impl FnOnce(String) + Send + 'static,
@@ -86,20 +102,46 @@ fn quick_check_background(db_path: &Path) -> Result<(), String> {
     conn.busy_timeout(std::time::Duration::from_secs(10))
         .map_err(|e| e.to_string())?;
     let marker = check_failed_marker(db_path);
-    if let Err(err) = quick_check_report(&conn) {
-        let _ = std::fs::write(
-            &marker,
-            format!("数据库完整性检查失败：{err}\n请备份 corpmail.db 后检查磁盘。\n"),
-        );
-        eprintln!("[db] 完整性检查失败（不阻断启动）：{err}；标记 {}", marker.display());
-        return Err(err);
+    let mut attempt = 0usize;
+    loop {
+        match quick_check_report(&conn) {
+            Ok(()) => {
+                // 上次检查失败但本次恢复：清标记，避免横幅长期滞留
+                if marker.exists() {
+                    let _ = std::fs::remove_file(&marker);
+                }
+                set.insert(key);
+                return Ok(());
+            }
+            Err(err) if is_lock_contention(&err) => {
+                if attempt < QUICK_CHECK_RETRY_DELAYS.len() {
+                    let delay = QUICK_CHECK_RETRY_DELAYS[attempt];
+                    eprintln!(
+                        "[db] 完整性检查遇瞬时锁竞争（第 {} 次）：{err}；{delay}s 后重试",
+                        attempt + 1
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(delay));
+                    attempt += 1;
+                    continue;
+                }
+                // 重试耗尽仍撞锁：这不是数据损坏。不写标记、不出横幅；
+                // 也不插入 QUICK_CHECKED，下次启动会再试一次。
+                eprintln!("[db] 完整性检查因持续锁竞争跳过（不视为损坏）：{err}");
+                return Ok(());
+            }
+            Err(err) => {
+                let _ = std::fs::write(
+                    &marker,
+                    format!("数据库完整性检查失败：{err}\n请备份 corpmail.db 后检查磁盘。\n"),
+                );
+                eprintln!(
+                    "[db] 完整性检查失败（不阻断启动）：{err}；标记 {}",
+                    marker.display()
+                );
+                return Err(err);
+            }
+        }
     }
-    // 上次检查失败但本次恢复：清标记，避免横幅长期滞留
-    if marker.exists() {
-        let _ = std::fs::remove_file(&marker);
-    }
-    set.insert(key);
-    Ok(())
 }
 
 /// `PRAGMA quick_check`：返回 Ok(()) 表示「ok」，否则带 SQLite 原文错误。

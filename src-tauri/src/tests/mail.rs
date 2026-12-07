@@ -2778,6 +2778,70 @@ fn r24_quick_check_runs_once_per_path_per_process() {
 }
 
 #[test]
+fn quick_check_lock_contention_is_not_corruption() {
+    // FTS5 校验撞并发写锁报 `database is locked`（SQLITE_BUSY），与
+    // `malformed inverted index` / `database disk image is malformed` 的真实
+    // 损坏完全不同；误判会让用户看到假的「数据可能损坏」横幅。
+    for err in [
+        "unable to validate the inverted index for FTS5 table main.email_fts: database is locked",
+        "database is locked",
+        "database table is locked",
+        "database is busy",
+        "Database is LOCKED",
+    ] {
+        assert!(crate::db::is_lock_contention(err), "锁竞争须识别：{err}");
+    }
+    for err in [
+        "malformed inverted index for FTS5 table main.email_fts",
+        "database disk image is malformed",
+        "database corruption",
+        "ok",
+    ] {
+        assert!(
+            !crate::db::is_lock_contention(err),
+            "真实损坏不得当锁竞争放过：{err}"
+        );
+    }
+}
+
+#[test]
+fn quick_check_lock_contention_never_writes_corruption_marker() {
+    // 静态护栏：锁竞争分支只能退避重试 + 记日志，不得写损坏标记；
+    // 只有兜底的真损坏分支才允许 std::fs::write(marker)。
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db.rs"),
+    )
+    .expect("db.rs 可读");
+    let start = src
+        .find("fn quick_check_background(")
+        .expect("quick_check_background 存在");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+    let guard = body
+        .find("is_lock_contention(&err)")
+        .expect("须按锁竞争分类");
+    let retry = body
+        .find("QUICK_CHECK_RETRY_DELAYS")
+        .expect("锁竞争须退避重试");
+    let write = body
+        .find("std::fs::write(")
+        .expect("真损坏分支须写标记");
+    assert!(
+        guard < retry && retry < write,
+        "分类→退避→真损坏写标记的顺序须固定：{body}"
+    );
+    let lock_branch = &body[guard..write];
+    assert!(
+        !lock_branch.contains("std::fs::write"),
+        "锁竞争分支不得写损坏标记：{lock_branch}"
+    );
+    assert!(
+        body.contains("return Ok(());"),
+        "锁竞争耗尽须正常返回，不触发失败横幅"
+    );
+}
+
+#[test]
 fn quick_check_background_clears_stale_marker() {
     // 后台检查用独立只读连接跑通后必须清掉上次失败遗留的标记，
     // 否则横幅会长期滞留。用带进程号的独立目录避免污染 QUICK_CHECKED 集合。

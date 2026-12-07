@@ -174,6 +174,32 @@ MUTATIONS = {
 """,
         rust_test("quick_check_background_clears_stale_marker"),
     ),
+    # 完整性检查把瞬时写锁误判成损坏 → 用户看到假的「数据可能损坏」横幅。
+    "perf_quick_check_lock_misreported_as_corruption": (
+        "src-tauri/src/db.rs",
+        r"""pub(crate) fn is_lock_contention(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("database is busy")
+        || lower.contains("sqlite_busy")
+        || lower.contains("sqlite_locked")
+}
+""",
+        r"""pub(crate) fn is_lock_contention(err: &str) -> bool {
+    let _ = err;
+    false
+}
+""",
+        rust_test("quick_check_lock_contention_is_not_corruption"),
+    ),
+    # 升级版本漏改 MSIX Identity → 安装包版本与应用自报版本不一致。
+    "release_version_manifest_desync": (
+        "store-assets/msix/AppxManifest.xml",
+        '    Version="0.3.1.0"\n',
+        '    Version="0.3.0.0"\n',
+        rust_test("release_version_consistent_across_manifests"),
+    ),
 }
 
 
