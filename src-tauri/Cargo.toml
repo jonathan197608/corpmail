@@ -1,6 +1,6 @@
 [package]
 name = "corpmail"
-version = "0.3.0"
+version = "0.3.1"
 description = "CorpMail - Tauri + htmx 企业邮箱客户端（Rust 端渲染，无 Node 构建链）"
 edition = "2024"
 

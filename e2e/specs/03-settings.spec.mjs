@@ -74,7 +74,7 @@ describe('03 设置与收件状态', () => {
     const text = await $('#settings-pane').getText()
     expect(text).toContain('关于')
     expect(text).toContain('企业邮箱本地客户端')
-    // 版本号 vX.Y.Z（app_version 注入；e2e 二进制按 Cargo.toml 0.3.0）
+    // 版本号 vX.Y.Z（app_version 注入；e2e 二进制按 Cargo.toml 0.3.1）
     expect(text).toMatch(/v\d+\.\d+\.\d+/)
     // 隐私承诺与零遥测（上架口径）
     expect(text).toContain('不包含广告或遥测组件')

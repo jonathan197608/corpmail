@@ -76,7 +76,7 @@ magick "$SRC/004-设置-存储管理.png"           -resize 1920x -gravity north
 
 # 3) [每次] 打包（自动复制 manifest + 图标 + exe/dll 并调 winapp package）：
 powershell -ExecutionPolicy Bypass -File scripts\build-msix.ps1
-#    产物：store-assets\msix\out\CorpMail_0.3.0.0_x64.msix（未签名，微软代签）
+#    产物：store-assets\msix\out\CorpMail_0.3.1.0_x64.msix（未签名，微软代签）
 #    （可 -InstallDir 覆盖安装目录；-WinApp 指定 winapp.exe 路径）
 
 # 4) Partner Center 提交（商店认证后微软代签）

@@ -1059,8 +1059,9 @@ fn r28_startup_stages_written_to_log_file() {
 
 #[test]
 fn startup_quick_check_runs_off_critical_path() {
-    // 5 万封库 quick_check 实测 49s：必须移出 db::open，改后台只读连接，
-    // 启动链在 workers 起来后调度；失败写标记并经启动横幅提示。
+    // 5 万封库 quick_check 实测 49s：必须移出 db::open，改后台独立可读写连接，
+    // 启动链在 workers 起来后调度；真损坏写标记并经启动横幅提示，
+    // 瞬时锁竞争退避重试后仅记日志、不出损坏告警。
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let db = rs_strip_line_comments(
         &std::fs::read_to_string(manifest.join("src/db.rs")).expect("db.rs 可读"),
@@ -1314,4 +1315,37 @@ fn r29_split_menu_hidden_link_is_really_hidden() {
     let rule = css.find(".topbar .split-menu a[hidden]").unwrap();
     let block = &css[rule..rule + 90];
     assert!(block.contains("display: none"), "[hidden] 规则必须设 display:none");
+}
+
+#[test]
+fn release_version_consistent_across_manifests() {
+    // 版本号必须四链一致：Cargo.toml / Cargo.lock / tauri.conf.json / MSIX Identity。
+    // 0.3.0 上架后的每次补丁都要同步，漏一处会出现安装包版本与应用版本不一致。
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let version = env!("CARGO_PKG_VERSION");
+    let parts: Vec<&str> = version.split('.').collect();
+    assert_eq!(parts.len(), 3, "版本须三段式：{version}");
+
+    let cargo = std::fs::read_to_string(root.join("Cargo.toml")).expect("Cargo.toml 可读");
+    assert!(
+        cargo.contains(&format!("version = \"{version}\"")),
+        "Cargo.toml 版本须为 {version}"
+    );
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock 可读");
+    assert!(
+        lock.contains(&format!("name = \"corpmail\"\nversion = \"{version}\"")),
+        "Cargo.lock 的 corpmail 版本须为 {version}"
+    );
+    let tauri = std::fs::read_to_string(root.join("tauri.conf.json")).expect("tauri.conf.json 可读");
+    assert!(
+        tauri.contains(&format!("\"version\": \"{version}\"")),
+        "tauri.conf.json 版本须为 {version}"
+    );
+    let manifest = std::fs::read_to_string(root.join("../store-assets/msix/AppxManifest.xml"))
+        .expect("AppxManifest.xml 可读");
+    let msix_version = format!("Version=\"{}.{}.{}.0\"", parts[0], parts[1], parts[2]);
+    assert!(
+        manifest.contains(&msix_version),
+        "MSIX Identity 版本须为 {msix_version}"
+    );
 }

@@ -16,7 +16,7 @@
   <!-- 版本四段制，末段固定 0（商店规则）；随应用 CARGO_PKG_VERSION 同步 -->
   <Identity
     Name="JonathanHuang.corpmail"
-    Version="0.3.0.0"
+    Version="0.3.1.0"
     ProcessorArchitecture="x64"
     Publisher="CN=3DAC9C91-AE75-4F8D-A413-16DBAF29757A"/>
 

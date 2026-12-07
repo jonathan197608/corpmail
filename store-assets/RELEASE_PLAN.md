@@ -1,7 +1,8 @@
 # CorpMail · Microsoft Store 上架方案
 
-> 版本：v1.4（2026-11-30）｜目标版本 0.3.0｜保留名 JonathanHuang.corpmail
+> 版本：v1.5（2026-12-07）｜目标版本 0.3.1｜保留名 JonathanHuang.corpmail
 > 本文档为执行总纲：阶段、步骤、责任分工、提交物与回退策略。
+> v1.5 修订：0.3.0 已于 2026-12-07 在 Microsoft Store 上架；后续修复走 0.3.1 补丁版本，NSIS 与 MSIX 均须从新 HEAD 重构建，禁止复用 0.3.0 产物。
 > v1.4 修订：明确生产版本只发布 NSIS（GitHub Release / 内网）与 Microsoft Store（MSIX）两个渠道；macOS 仅用于本地开发与交叉构建 Windows 包，不产出 dmg、不作为分发目标。
 > v1.3 修订：商店截图 5 张全部换为当前版本 E2E 实机渲染（原图为 2026-10-29
 > 旧 UI，设置页 4 tab / mailbox.toml，与 0.3.0 不符）；listing 隐私描述对齐
@@ -36,12 +37,12 @@ MSIX 使用默认写虚拟化，与 NSIS 渠道数据各自独立（首次启动
 1. Windows 10/11 机器装 **WinApp CLI**（微软官方 microsoft/winappCli）：
    `winget install Microsoft.winappcli --source winget`
    （打包引擎 makeappx 由 CLI 自动从 NuGet 拉取，无需任何 Windows SDK 组件）
-2. 该机已用 `CorpMail_0.3.0_x64-setup.exe` 安装并验证应用（NSIS 渠道，
+2. 该机已用 `CorpMail_0.3.1_x64-setup.exe` 安装并验证应用（NSIS 渠道，
    记下安装目录，默认 `C:\Program Files\CorpMail`，下文以 `D:\CorpMail` 为例）
 
-> **禁止复用磁盘上的旧 NSIS 产物**：当前 `src-tauri/target/.../nsis/CorpMail_0.3.0_x64-setup.exe`
-> 的 mtime 为 2026-11-30 13:59，早于 R27 之后的全部修复（含 R27–R44），直接从它重打 MSIX 会把
-> 已修缺陷带进商店包。必须从当前 HEAD 重跑 `scripts/build-windows.sh`，再用新 NSIS 重打 MSIX。
+> **禁止复用磁盘上的旧 NSIS 产物**：已上架的 `CorpMail_0.3.0_x64-setup.exe`
+> 不含 0.3.1 的完整性检查误报修复，直接从它重打 MSIX 会把已修缺陷带进商店包。
+> 必须从当前 HEAD 重跑 `scripts/build-windows.sh`，再用新 NSIS 重打 MSIX。
 
 > 本机测试与功能验收均在 NSIS 渠道完成，MSIX 只出未签名商店提交包
 > （商店认证后微软代签，上传时的签名一律被替换，无需本地证书）
@@ -50,14 +51,14 @@ MSIX 使用默认写虚拟化，与 NSIS 渠道数据各自独立（首次启动
 
 ```
 [macOS]   scripts/build-windows.sh
-   └→ 产物 CorpMail_0.3.0_x64-setup.exe（NSIS）→ 拷贝到 Windows 机
+   └→ 产物 CorpMail_0.3.1_x64-setup.exe（NSIS）→ 拷贝到 Windows 机
 [Windows] 运行安装器，安装并测试 CorpMail（默认 C:\Program Files\CorpMail）
 [Windows] 装 WinApp CLI（winget install Microsoft.winappcli --source winget）
 [Windows] git clone 本仓库最新 main
    └→ powershell -ExecutionPolicy Bypass -File scripts\build-msix.ps1
           （自动探测安装目录与版本，出未签名商店提交包；
            -InstallDir / -WinApp 可覆盖）
-   └→ 产物 store-assets\msix\out\CorpMail_0.3.0.0_x64.msix（未签名，微软代签）
+   └→ 产物 store-assets\msix\out\CorpMail_0.3.1.0_x64.msix（未签名，微软代签）
 ```
 
 ### 步骤
@@ -70,16 +71,16 @@ git clone https://github.com/jonathan197608/corpmail && cd corpmail
 
 # 3) 出商店提交包（复制 manifest + 图标 + exe/dll 到同一目录 → winapp package）
 powershell -ExecutionPolicy Bypass -File scripts\build-msix.ps1
-# 产物：store-assets/msix/out/CorpMail_0.3.0.0_x64.msix（未签名，微软代签）
+# 产物：store-assets/msix/out/CorpMail_0.3.1.0_x64.msix（未签名，微软代签）
 ```
 
 ### 提交物
-- `CorpMail_0.3.0.0_x64.msix`（上传商店）
+- `CorpMail_0.3.1.0_x64.msix`（上传商店）
 
 ### 收尾（商店提交后）
 - 打版本基线 tag（商店包提交后）：
-   `git tag v0.3.0 && git push origin v0.3.0`
-   （遵循 v0.1.0 / v0.2.3 惯例；tag 落在提交商店的最终 commit 上）
+   `git tag v0.3.1 && git push origin v0.3.1`
+   （遵循 v0.1.0 / v0.2.3 / v0.3.0 惯例；tag 落在提交商店的最终 commit 上）
 
 ## 三、阶段 2：Partner Center 逐字段提交（按 store-listing.md）
 
@@ -133,7 +134,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-msix.ps1
 | 截图 5 张 1920×1080 | ✅ 2026-12-04 用当前 HEAD 的三阶段 E2E 实机渲染重生成（列表行内按钮移除、顶栏跨页全选归位、侧栏收取状态与高亮均为最新版；原 11-26 旧 UI 截图已弃用）；测试账号邮箱、示例姓名、开发机数据目录路径已打码 |
 | 商店大图 1920×1080 / 1080×1920 | ✅ 2026-12-04 用打码后的截图拼装，位于 `store-assets/hero/` |
 | build-msix.ps1（PowerShell 原生，WinApp CLI 打包） | ✅ |
-| 版本 0.3.0 全链统一 | ✅ |
+| 版本 0.3.1 全链统一（Cargo.toml / Cargo.lock / tauri.conf.json / AppxManifest.xml） | ✅ |
 | identifier/数据目录 com.corpmail.desktop | ✅ 本版统一（无存量用户，无需迁移） |
 | 品牌（productName=CorpMail；窗口标题/托盘菜单中文名「企业邮箱客户端」） | ✅ 本版统一 |
 | 公开隐私文档路径（仓库根） | ✅ 已修复（原 docs/ 整体在 .gitignore，链接会 404） |

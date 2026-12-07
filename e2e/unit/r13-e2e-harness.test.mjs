@@ -162,7 +162,7 @@ test('R32 CHANGELOG 首个版本块不得早于素材定稿日期冒充已首发
     const changelog = read('CHANGELOG.md');
     const first = changelog.match(/## \[([^\]]+)\] - (\S+)/);
     assert.ok(first, 'CHANGELOG 须有版本块');
-    assert.notEqual(first[2], '2026-11-25', '0.3.0 未实际发布，日期不得写成 11-25');
+    assert.notEqual(first[2], '2026-11-25', '首个版本块日期不得早于核心修复，写成 11-25 属冒充首发');
 });
 
 test('R32 E2b 须等服务端「已保存」并二次从服务端读，不得只等本地输入值', () => {
